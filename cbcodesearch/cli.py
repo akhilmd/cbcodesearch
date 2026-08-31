@@ -15,7 +15,6 @@ import sys
 from . import __version__, logging_setup
 
 _NOT_YET = {
-    "serve": "1.3",
     "doctor": "1.4",
     "index": "4.4",
     "search": "5.x",
@@ -69,6 +68,14 @@ def main(argv: list[str] | None = None) -> int:
 
     # Guard only the stdio transport: every other command legitimately writes to stdout.
     logging_setup.install(guard_stdout=(command == "serve"))
+
+    if command == "serve":
+        # Imported here, not at module scope: `--version` and `--help` must not pay for
+        # the MCP SDK, nor break on an import-time failure in it.
+        from .server import serve
+
+        serve()
+        return 0
 
     step = _NOT_YET.get(command)
     print(

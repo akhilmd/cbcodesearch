@@ -25,17 +25,26 @@ def test_version():
 
 
 def test_serve_writes_nothing_to_stdout():
-    """Even the not-implemented path must not put a byte on the protocol stream."""
+    """A real server run: stdin is closed immediately, so it starts, sees EOF and stops.
+    Nothing but JSON-RPC may reach stdout, and with no client there is no JSON-RPC."""
     proc = run_cli("serve")
     assert proc.stdout == "", f"stdout was not empty: {proc.stdout!r}"
-    assert "not implemented" in proc.stderr
-    assert proc.returncode == 2
+    assert "serving on stdio" in proc.stderr
+    assert proc.returncode == 0
 
 
 def test_no_arguments_defaults_to_serve():
+    """MCP clients launch the bare command; it must be the stdio server."""
     proc = run_cli()
     assert proc.stdout == ""
-    assert "cbcodesearch serve" in proc.stderr
+    assert "serving on stdio" in proc.stderr
+    assert proc.returncode == 0
+
+
+def test_unimplemented_commands_say_which_step_implements_them():
+    proc = run_cli("doctor")
+    assert proc.returncode == 2
+    assert "not implemented yet (lands in step 1.4)" in proc.stderr
 
 
 def test_every_documented_command_parses():

@@ -133,6 +133,34 @@ def _guard() -> None:
     sys.stdout = _StderrProxy(sys.stderr)  # type: ignore[assignment]
 
 
+def release_for_transport() -> TextIO:
+    """Put the real stdout back on `sys.stdout`, and return it.
+
+    The MCP stdio transport protects fd 1 only if `sys.stdout.buffer.fileno() == 1`. Our
+    proxy answers 2, so the transport would serve the protocol on the passed stream's
+    buffer (stderr) and never answer a request (measured, s11). Hand the real stream back
+    before starting the transport; `reinstall_guard()` restores ours once the transport
+    has claimed the descriptor.
+    """
+    real = protocol_stdout()
+    sys.stdout = real
+    return real
+
+
+def reinstall_guard() -> None:
+    """Re-point `sys.stdout` at stderr, after the transport has claimed fd 1.
+
+    The transport's claim is fd-level: it catches raw `os.write(1)` and child processes
+    but *not* a buffered Python `print`, which sits in stdout's BufferedWriter until
+    interpreter exit, when the claim is released and fd 1 is the wire again. Measured in
+    s11: the stray print reached the client as a JSON parse error. The two guards are
+    complementary, not redundant.
+    """
+    if _protocol_stdout is None:  # nothing was ever guarded
+        return
+    sys.stdout = _StderrProxy(sys.stderr)  # type: ignore[assignment]
+
+
 def protocol_stdout() -> TextIO:
     """The real stdout, reserved for MCP JSON-RPC framing.
 

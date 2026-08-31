@@ -36,6 +36,10 @@ packages = ["cbcodesearch"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+# Spikes are throwaway experiments, not product code: their value is the finding they
+# recorded, and they are kept only as evidence. Linting them invites edits to code whose
+# results are already written down.
+extend-exclude = ["spikes"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
