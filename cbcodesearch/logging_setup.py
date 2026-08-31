@@ -113,6 +113,18 @@ def install(*, guard_stdout: bool = False, force: bool = False) -> None:
         _guard()
 
 
+def set_level(level: str | int) -> None:
+    """Re-apply the level once `Settings` is built.
+
+    `install()` runs before anything else imports, so it reads the process environment
+    directly and cannot see a `CBCODESEARCH_LOG_LEVEL` in `~/.cbcodesearch/.env`. Commands that
+    build `Settings` call this to close the gap.
+    """
+    if isinstance(level, str):
+        level = getattr(logging, level.strip().upper(), logging.INFO)
+    logging.getLogger().setLevel(level)
+
+
 def _guard() -> None:
     global _protocol_stdout
     if _protocol_stdout is not None:

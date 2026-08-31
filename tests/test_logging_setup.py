@@ -100,3 +100,20 @@ def test_log_level_from_env():
 
     junk = run_child(src, env={"CBCODESEARCH_LOG_LEVEL": "chatty", "PATH": "/usr/bin:/bin"})
     assert junk.returncode == 0, junk.stderr  # unknown level falls back, never raises
+
+
+def test_set_level_applies_a_level_that_install_could_not_see():
+    """A level configured in ~/.cbcodesearch/.env only reaches logging via Settings."""
+    src = (
+        "import logging\n"
+        "from cbcodesearch import logging_setup\n"
+        "logging_setup.install()\n"
+        "logging_setup.set_level('debug')\n"
+        "logging.getLogger('cbcodesearch.test').debug('debug-marker')\n"
+        "logging_setup.set_level('nonsense')\n"
+        "logging.getLogger('cbcodesearch.test').info('info-marker')\n"
+    )
+    proc = run_child(src)
+    assert proc.returncode == 0, proc.stderr
+    assert "debug-marker" in proc.stderr
+    assert "info-marker" in proc.stderr
