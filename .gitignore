@@ -14,3 +14,4 @@ build/
 
 # Working plans and design docs: local only, deliberately untracked
 plans/
+spikes/out/
