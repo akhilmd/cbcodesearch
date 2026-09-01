@@ -53,9 +53,10 @@ from ..scan import merkle
 from ..scan.walk import scan
 from ..store import keys as k
 from ..store.couchbase import CouchbaseStore, process_identity
-from ..store.indexes import IndexManager
+from ..store.indexes import ALL_INDEXES, ONLINE, IndexManager
 from ..store.schema import SyncState, utc_now
 from ..store.stats import StatsStore
+from .churn import ZERO, Churn, describe, due_for_rebuild
 from .indexer import IndexProgress, embedded_text, file_chunks
 from .reconcile import (
     LOST,
@@ -112,6 +113,14 @@ class SyncResult:
     #: Normally empty: the indexes exist by the time a sync runs. Non-empty when this pass
     #: finished what a killed `build_index` started (P-INV-3).
     indexes_built: tuple[str, ...] = ()
+    #: P14. Normally empty: the gate is lax enough that ordinary work never reaches it.
+    codebook_rebuilt: tuple[str, ...] = ()
+    rebuild_seconds: float = 0.0
+    #: Mutations since the codebook was trained, *after* this pass; zero when this pass
+    #: retrained it.
+    churn: Churn = field(default_factory=Churn)
+    #: A rebuild dropped the indexes and then failed. The next sync repairs it.
+    rebuild_pending: bool = False
     snapshot_written: bool = False
     duration_seconds: float = 0.0
     failures: list[tuple[str, str]] = field(default_factory=list)
@@ -146,6 +155,10 @@ class SyncResult:
                          f"({self.reuse_rate:.0%})")
         if self.indexes_built:
             parts.append(f"built {', '.join(self.indexes_built)}")
+        if self.codebook_rebuilt:
+            parts.append(f"retrained the codebook in {self.rebuild_seconds:.1f}s")
+        if self.rebuild_pending:
+            parts.append("a codebook rebuild failed; the next sync will repair it")
         for count, label in ((self.oversized, "chunks too long to embed"),
                              (self.files_failed, "files failed"),
                              (self.files_poisoned, "files skipped as poison"),
@@ -229,8 +242,10 @@ async def sync_codebase(root: str | Path, settings: Settings, *,
 
         # Normally a no-op (one `system:indexes` query), but it is the only thing that
         # rescues a collection whose `build_index` was killed before the DDL ran
-        # (P-INV-3): its data would converge here and stay unsearchable forever.
-        if result.changed:
+        # (P-INV-3): its data would converge here and stay unsearchable forever. The same
+        # call repairs a rebuild that failed after dropping (see `_maybe_rebuild`), which
+        # is why an unchanged pass still makes it when that flag is set.
+        if result.changed or (state is not None and state.rebuild_pending):
             progress.stage = "building indexes"
             report(force=True)
             await _ensure_indexes(store, collection, meta, result)
@@ -240,6 +255,16 @@ async def sync_codebase(root: str | Path, settings: Settings, *,
             report(force=True)
             await _sweep(store, collection, scanned, result, before=started_at,
                          reconcile_manifests=not empty_scan)
+
+        # P14: retrain the codebook when the corpus has churned far enough to have moved
+        # out from under it. Only after a pass that changed something (an idle sync cannot
+        # have crossed a threshold it did not move) and **after the sweep**, whose
+        # deletions are churn like any other. Before it, a pass whose only change came
+        # from the sweep skipped the gate and then wrote a *zeroed* counter, silently
+        # discarding everything accumulated since the last build.
+        if result.changed:
+            progress.stage = "rebuilding the codebook"
+            await _maybe_rebuild(store, collection, meta, state, result, report=report)
 
         await _write_state(store, collection, state, previous, cas, diff, result,
                            counter=counter, full=full,
@@ -372,6 +397,65 @@ async def _ensure_indexes(store, collection: str, meta, result: SyncResult) -> N
         log.info("sync built %s on %s", ", ".join(outcome.built), collection)
 
 
+async def _maybe_rebuild(store, collection: str, meta, state: SyncState | None,
+                         result: SyncResult, *, report: _Reporter) -> None:
+    """The churn gate (P14), and the one place a sync drops an index.
+
+    Three preconditions, each a way this could otherwise make things worse:
+
+    - **the corpus must be non-empty**, or the build has nothing to train on (P-INV-3)
+      and we would drop the indexes and fail to put them back;
+    - **every index must be online now**, because dropping under a live searcher is the
+      one operation that genuinely breaks concurrent readers (§6.2), and compounding an
+      already-broken index state helps nobody;
+    - **the churn must exceed `REBUILD_FACTOR` times the corpus**, measured against
+      `__stats__`, which is approximate by design (P13) and plenty for a gate this lax.
+
+    A failure leaves the indexes dropped, so it sets `rebuildPending`: the next sync calls
+    `ensure` whether or not it changed anything, and rebuilds what is missing. The counter
+    is zeroed only on success: a rebuild that did not happen must not look like one that
+    did.
+    """
+    stored = Churn.from_document(state.churn_since_build if state else None)
+    pending = stored.plus(inserted=result.inserted, deleted=result.deleted,
+                          revectored=result.revectored)
+    result.churn = pending
+
+    stats = await StatsStore(store, collection).read()
+    corpus = getattr(stats, "document_count", 0)
+    if not due_for_rebuild(pending, corpus):
+        return
+
+    manager = IndexManager(store, collection, codebase_path=result.codebase_path)
+    dimension = (meta.embedding or {}).get("dimension")
+    states = await manager.states()
+    if not dimension or not all(states.get(name) == ONLINE for name in ALL_INDEXES):
+        log.info("%s has churned %s but its indexes are not all online (%s); "
+                 "leaving the codebook alone this pass", collection,
+                 describe(pending, corpus), states or "none")
+        return
+
+    log.info("rebuilding the codebook on %s: %s", collection, describe(pending, corpus))
+    report(force=True)
+    started = time.monotonic()
+    try:
+        outcome = await manager.rebuild(dimension=dimension)
+    except Exception:
+        # The drop has already happened. Say so loudly and leave a mark the next pass
+        # acts on, rather than a collection that is quietly unsearchable until someone
+        # re-indexes it by hand.
+        result.rebuild_pending = True
+        log.exception("the codebook rebuild on %s failed after dropping its indexes; "
+                      "the next sync will rebuild them", collection)
+        return
+
+    result.codebook_rebuilt = tuple(outcome.built)
+    result.rebuild_seconds = time.monotonic() - started
+    result.churn = ZERO
+    log.info("rebuilt %s on %s in %.1fs; nothing was re-embedded",
+             ", ".join(outcome.built), collection, result.rebuild_seconds)
+
+
 async def _is_poison(store, collection: str, relative_path: str) -> bool:
     """§5.4: a file that has failed `MAX_FAILURES` times is not opened again.
 
@@ -469,16 +553,18 @@ async def _write_state(store, collection: str, state: SyncState | None,
                        diff: merkle.Diff, result: SyncResult, *, counter: int,
                        full: bool, duration_ms: int) -> None:
     """Persist the snapshot: cheaply when the tree did not move, fully when it did."""
-    churn = dict(state.churn_since_build) if state else {}
-    churn = {"inserts": churn.get("inserts", 0) + result.inserted,
-             "deletes": churn.get("deletes", 0) + result.deleted,
-             "revectors": churn.get("revectors", 0) + result.revectored}
+    # `result.churn` is authoritative when the gate ran: it is either the accumulated
+    # total or zero, and only the gate knows which. When the pass changed nothing the
+    # gate is skipped, so the stored total carries forward unchanged.
+    churn = result.churn if result.changed else Churn.from_document(
+        state.churn_since_build if state else None)
     counters = {
         "lastSyncAt": utc_now(),
         "lastSyncDurationMs": duration_ms,
         "lastResult": _last_result(result),
         "fullHashCounter": merkle.next_counter(counter, did_full_hash=full),
-        "churnSinceBuild": churn,
+        "churnSinceBuild": churn.to_document(),
+        "rebuildPending": result.rebuild_pending,
     }
 
     if cas and _tree_is_current(previous, diff.tree):
@@ -500,7 +586,8 @@ async def _write_state(store, collection: str, state: SyncState | None,
                          last_sync_duration_ms=duration_ms,
                          last_result=counters["lastResult"],
                          full_hash_counter=counters["fullHashCounter"],
-                         churn_since_build=churn).to_document()
+                         churn_since_build=churn.to_document(),
+                         rebuild_pending=result.rebuild_pending).to_document()
     if not await store.write_document(collection, k.SYNC_KEY, document, cas):
         # Another server synced the same codebase while we did. Its snapshot is as valid
         # as ours would have been, and this one is an accelerator: nothing to repair.

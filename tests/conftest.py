@@ -75,3 +75,33 @@ async def store():
 def temp_collection_name() -> str:
     """A collection name no other run will reuse."""
     return f"test_{uuid.uuid4().hex[:12]}"
+
+
+# -- the sync pipeline's doubles (see `sync_fakes.py`) -------------------------------------
+
+
+@pytest.fixture
+def corpus(tmp_path):
+    """Three small Go files in two directories: a Merkle tree with depth, and failure
+    messages that stay readable."""
+    from sync_fakes import go_file
+
+    (tmp_path / "store").mkdir()
+    (tmp_path / "store" / "lss.go").write_text(go_file("store", "Append", "_ = input"))
+    (tmp_path / "store" / "page.go").write_text(go_file("store", "Split", "_ = input"))
+    (tmp_path / "main.go").write_text(go_file("main", "Run", "println(1)"))
+    return tmp_path
+
+
+@pytest.fixture
+def fake_sync_services(monkeypatch):
+    """`__stats__` has its own CAS-composition tests and the index DDL needs a live query
+    service, so both are stubbed for every test that drives `sync_codebase`."""
+    from sync_fakes import FakeIndexManager, FakeStats
+
+    from cbcodesearch.pipeline import sync as sync_module
+
+    monkeypatch.setattr(sync_module, "StatsStore", FakeStats)
+    monkeypatch.setattr(sync_module, "IndexManager", FakeIndexManager)
+    FakeIndexManager.reset()
+    return FakeIndexManager

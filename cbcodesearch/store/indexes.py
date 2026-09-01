@@ -78,6 +78,11 @@ def adaptive_nprobes(document_count: int) -> int:
 
 BUILD_TIMEOUT_SECONDS = 1800.0
 BUILD_POLL_SECONDS = 1.0
+
+#: How long a CREATE may retry while the query service catches up with a collection that
+#: KV already sees (P-INV-7 is per-service). Matches the store's own propagation window.
+KEYSPACE_PROPAGATION_TIMEOUT = 30.0
+KEYSPACE_POLL_SECONDS = 0.5
 #: How long to wait for another process's DDL lease before giving up on the build. The
 #: builder polls the same index states we do, so a loser simply waits for the winner.
 DDL_LEASE_WAIT_SECONDS = 60.0
@@ -360,7 +365,7 @@ class IndexManager:
                                 (SPARSE_INDEX, sparse_ddl(self.keyspace))):
             if name in states:
                 continue
-            await self.store.query(statement)
+            await self._create_when_visible(statement)
             created.append(name)
 
         pending = [name for name in ALL_INDEXES if states.get(name) != ONLINE]
@@ -383,6 +388,32 @@ class IndexManager:
         return BuildOutcome(created=tuple(created), built=tuple(pending), states=states,
                             duration_seconds=time.monotonic() - started)
 
+    async def _create_when_visible(self, statement: str) -> None:
+        """Run one CREATE, retrying while the query service cannot see the keyspace yet.
+
+        Collection creation propagates asynchronously **per service** (P-INV-7's
+        sibling): `create_collection` waits for KV visibility, but the query service
+        discovers new keyspaces on its own schedule, so a CREATE INDEX fired straight
+        after it can be refused with 12003 "Keyspace not found in CB datastore". Measured
+        live: usually instant, occasionally seconds behind under metadata churn, and when
+        it struck, the loser of the DDL race waited out its whole build timeout for
+        indexes whose CREATE had died. Bounded retry on exactly that error; anything else
+        propagates untouched.
+        """
+        from couchbase.exceptions import KeyspaceNotFoundException
+
+        deadline = time.monotonic() + KEYSPACE_PROPAGATION_TIMEOUT
+        while True:
+            try:
+                await self.store.query(statement)
+                return
+            except KeyspaceNotFoundException:
+                if time.monotonic() >= deadline:
+                    raise
+                log.debug("the query service cannot see %s yet; retrying the CREATE",
+                          self.keyspace)
+                await asyncio.sleep(KEYSPACE_POLL_SECONDS)
+
     async def _wait_online(self, names, *, timeout: float,
                            build_error: Exception | None = None) -> dict[str, str]:
         deadline = time.monotonic() + timeout
@@ -402,9 +433,8 @@ class IndexManager:
             await asyncio.sleep(BUILD_POLL_SECONDS)
 
     async def drop(self, *, missing_ok: bool = True) -> list[str]:
-        """Drop every index we own. Documents and vectors survive: the index holds only
-        the partition over vectors the documents already carry, so a rebuild re-trains the
-        codebook from what is stored and re-embeds nothing."""
+        """Drop every index we own. Documents and vectors survive: a rebuild re-trains
+        the codebook and re-embeds nothing (measured in spike s65)."""
         states = await self.states()
         dropped = []
         for name in ALL_INDEXES:

@@ -247,6 +247,55 @@ async def test_ensure_creates_everything_deferred_then_builds_once():
     assert outcome.online
 
 
+async def test_a_create_outrunning_the_query_service_is_retried_not_fatal(monkeypatch):
+    """Collection creation propagates per service (P-INV-7): KV sees it before the query
+    service, so a CREATE fired straight after `create_collection` can be refused with
+    12003 "Keyspace not found in CB datastore". Measured live: it failed one run outright
+    and left the DDL race's loser waiting out its whole build timeout for indexes whose
+    CREATE had died. The CREATE retries until the keyspace appears."""
+    from couchbase.exceptions import KeyspaceNotFoundException
+
+    monkeypatch.setattr("cbcodesearch.store.indexes.KEYSPACE_POLL_SECONDS", 0.01)
+
+    class LaggingStore(FakeStore):
+        def __init__(self, *, lag: int):
+            super().__init__()
+            self.lag = lag
+            self.refused = 0
+
+        async def query(self, statement: str, **options):
+            if statement.startswith("CREATE") and self.lag > 0:
+                self.lag -= 1
+                self.refused += 1
+                raise KeyspaceNotFoundException()
+            return await super().query(statement, **options)
+
+    store = LaggingStore(lag=2)
+    outcome = await manager(store).ensure(dimension=768, timeout=5)
+
+    assert store.refused == 2
+    assert set(outcome.created) == set(ALL_INDEXES)
+    assert outcome.online
+
+
+async def test_a_keyspace_that_never_appears_still_fails_in_bounded_time(monkeypatch):
+    """The retry covers a propagation window, not a missing keyspace: one that genuinely
+    does not exist (dropped from under us) must still surface as the error it is."""
+    from couchbase.exceptions import KeyspaceNotFoundException
+
+    monkeypatch.setattr("cbcodesearch.store.indexes.KEYSPACE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr("cbcodesearch.store.indexes.KEYSPACE_PROPAGATION_TIMEOUT", 0.05)
+
+    class GoneStore(FakeStore):
+        async def query(self, statement: str, **options):
+            if statement.startswith("CREATE"):
+                raise KeyspaceNotFoundException()
+            return await super().query(statement, **options)
+
+    with pytest.raises(KeyspaceNotFoundException):
+        await manager(GoneStore()).ensure(dimension=768, timeout=5)
+
+
 async def test_ensure_on_an_already_built_collection_touches_nothing():
     """The common case (every re-index of an indexed codebase) must cost one query."""
     store = FakeStore(online())

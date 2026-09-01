@@ -351,6 +351,10 @@ class SyncState:
     full_hash_counter: int = 0
     churn_since_build: dict[str, int] = field(
         default_factory=lambda: {"inserts": 0, "deletes": 0, "revectors": 0})
+    #: A churn-gated rebuild (P14) dropped the indexes and then failed to build them. The
+    #: next sync repairs it whether or not that pass changes anything; without the mark, a
+    #: quiet corpus would stay unsearchable until someone re-indexed it by hand.
+    rebuild_pending: bool = False
 
     def __post_init__(self) -> None:
         self.last_sync_at = self.last_sync_at or utc_now()
@@ -366,6 +370,7 @@ class SyncState:
             "lastResult": self.last_result,
             "fullHashCounter": self.full_hash_counter,
             "churnSinceBuild": self.churn_since_build,
+            "rebuildPending": self.rebuild_pending,
         }
 
     @classmethod
@@ -380,6 +385,7 @@ class SyncState:
             full_hash_counter=document.get("fullHashCounter", 0),
             churn_since_build=dict(document.get("churnSinceBuild")
                                    or {"inserts": 0, "deletes": 0, "revectors": 0}),
+            rebuild_pending=bool(document.get("rebuildPending", False)),
         )
 
 
