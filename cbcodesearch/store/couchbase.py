@@ -21,6 +21,8 @@ import logging
 import os
 import socket
 import uuid
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -39,6 +41,17 @@ log = logging.getLogger(__name__)
 #: only so a genuinely failed creation is reported rather than waited on forever.
 CREATE_PROPAGATION_TIMEOUT = 30.0
 CREATE_POLL_INTERVAL = 0.25
+
+#: In-flight KV operations per batch. The async SDK has no multi-ops (`insert_multi` and
+#: friends exist only on the synchronous `Collection`, P-INV-35), so a "batch" here is a
+#: bounded `gather` over single operations.
+#:
+#: Measured (findings 2.5, 2000 chunk documents with 768-float vectors, single-node
+#: cluster_run): inserts 4.1k/s at concurrency 1, ~6.0k/s from 4 onwards and flat to 256;
+#: gets 5.7k → 8.8k; removes 6.5k → 14.5k. Concurrency buys ~1.5x on inserts and nothing
+#: past 8; 32 sits mid-plateau for all three. KV is not the bottleneck: 130k chunks is
+#: ~22 s of insert time against ~45 min of embedding, so this is not worth tuning further.
+KV_CONCURRENCY = 32
 
 
 def timeout_exceptions() -> tuple[type[Exception], ...]:
@@ -110,6 +123,33 @@ class IncompatibleCollection(StoreError):
         super().__init__(message)
         self.differences = differences or []
         self.schema_version = schema_version
+
+
+@dataclass(slots=True)
+class BatchResult:
+    """What a batch of KV writes actually did.
+
+    `skipped` is not a failure: for content-addressed documents an existing key holds
+    identical bytes, so `DocumentExists` means the work was already done (P-INV-8).
+    Counting it as an error would make every re-sync look catastrophic; counting it as a
+    write would make the churn numbers a fiction.
+    """
+
+    stored: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    failed: dict[str, Exception] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return not self.failed
+
+    def raise_for_failures(self) -> None:
+        if self.failed:
+            key, exc = next(iter(self.failed.items()))
+            raise StoreError(
+                f"{len(self.failed)} of {len(self.stored) + len(self.skipped) + len(self.failed)}"
+                f" KV operations failed; first was {key}: {type(exc).__name__}: {exc}") from exc
 
 
 def process_identity() -> str:
@@ -363,6 +403,215 @@ class CouchbaseStore:
             raise IncompatibleCollection(
                 describe_mismatch(mine, recorded.comparability_payload()),
                 differences=differences)
+
+    # -- KV batches --------------------------------------------------------------------
+
+    async def _run_batch(self, collection_name: str, keys: list[str], operation,
+                         concurrency: int) -> dict[str, Any | Exception]:
+        """Bounded `gather` over single ops; the async SDK has no multi-ops (P-INV-35).
+
+        Exceptions are returned, not raised: a batch reports per-key outcomes, because
+        "already there" and "gone" are ordinary results for the operations above and only
+        the caller knows which of them matter.
+        """
+        collection = await self.collection(collection_name)
+        semaphore = asyncio.Semaphore(max(1, concurrency))
+
+        async def one(key: str):
+            async with semaphore:
+                try:
+                    return await operation(collection, key)
+                except Exception as exc:  # noqa: BLE001 - classified by the caller
+                    return await self.translate_timeout(collection_name, exc)
+
+        outcomes = await asyncio.gather(*(one(key) for key in keys))
+        return dict(zip(keys, outcomes, strict=True))
+
+    async def insert_many(self, collection_name: str, documents: Mapping[str, dict],
+                          concurrency: int = KV_CONCURRENCY) -> BatchResult:
+        """Insert content-addressed documents. `DocumentExists` is a skip (P-INV-8).
+
+        Never `upsert`: the key is derived from the content, so an existing document already
+        holds the bytes we were about to write. Skipping is correct, and it is what makes a
+        re-index of an unchanged tree nearly free.
+        """
+        from couchbase.exceptions import DocumentExistsException
+
+        keys = list(documents)
+
+        async def insert(collection, key: str):
+            return await collection.insert(key, documents[key])
+
+        result = BatchResult()
+        for key, outcome in (await self._run_batch(
+                collection_name, keys, insert, concurrency)).items():
+            if isinstance(outcome, DocumentExistsException):
+                result.skipped.append(key)
+            elif isinstance(outcome, Exception):
+                result.failed[key] = outcome
+            else:
+                result.stored.append(key)
+        return result
+
+    async def replace_many(self, collection_name: str, documents: Mapping[str, dict],
+                           concurrency: int = KV_CONCURRENCY) -> BatchResult:
+        """Replace in place: the revector path (P12).
+
+        No CAS: the new bytes are derived from content, so two racing servers write the same
+        thing. A missing document is reported rather than created, because a revector of
+        something already deleted means the reconcile's view is stale and the caller should
+        re-derive it.
+        """
+        from couchbase.exceptions import DocumentNotFoundException
+
+        keys = list(documents)
+
+        async def replace(collection, key: str):
+            return await collection.replace(key, documents[key])
+
+        result = BatchResult()
+        for key, outcome in (await self._run_batch(
+                collection_name, keys, replace, concurrency)).items():
+            if isinstance(outcome, DocumentNotFoundException):
+                result.missing.append(key)
+            elif isinstance(outcome, Exception):
+                result.failed[key] = outcome
+            else:
+                result.stored.append(key)
+        return result
+
+    async def remove_many(self, collection_name: str, keys: Iterable[str],
+                          concurrency: int = KV_CONCURRENCY) -> BatchResult:
+        """Delete. Already-gone is success: deletes are re-driven after a crash, and a
+        second attempt must not turn a completed sync into a failed one."""
+        from couchbase.exceptions import DocumentNotFoundException
+
+        async def remove(collection, key: str):
+            return await collection.remove(key)
+
+        result = BatchResult()
+        for key, outcome in (await self._run_batch(
+                collection_name, list(keys), remove, concurrency)).items():
+            if isinstance(outcome, DocumentNotFoundException):
+                result.missing.append(key)
+            elif isinstance(outcome, Exception):
+                result.failed[key] = outcome
+            else:
+                result.stored.append(key)
+        return result
+
+    async def get_many(self, collection_name: str, keys: Iterable[str],
+                       concurrency: int = KV_CONCURRENCY) -> dict[str, dict]:
+        """Fetch documents by key, silently omitting the ones that are gone.
+
+        The search path's hydration step: a chunk deleted between the index scan and the
+        fetch is a normal outcome of an eventually-consistent index, not an error.
+        """
+        from couchbase.exceptions import DocumentNotFoundException
+
+        async def get(collection, key: str):
+            return await collection.get(key)
+
+        found: dict[str, dict] = {}
+        failures: dict[str, Exception] = {}
+        for key, outcome in (await self._run_batch(
+                collection_name, list(keys), get, concurrency)).items():
+            if isinstance(outcome, DocumentNotFoundException):
+                continue
+            if isinstance(outcome, Exception):
+                failures[key] = outcome
+            else:
+                found[key] = outcome.content_as[dict]
+        if failures:
+            BatchResult(failed=failures).raise_for_failures()
+        return found
+
+    # -- retag: sub-document writes (P10) ----------------------------------------------
+
+    async def retag_many(self, collection_name: str, spans: Mapping[str, tuple[int, int, list]],
+                         concurrency: int = KV_CONCURRENCY) -> BatchResult:
+        """Update display spans on surviving chunks, without touching content or vectors.
+
+        A chunk whose content is unchanged but which moved must not be re-embedded or
+        re-keyed, but stale line numbers would make every result below an edit point at the
+        wrong lines, drifting further with each edit. So: one sub-doc write of three fields,
+        no vector traffic (P10).
+        """
+        import couchbase.subdocument as SD
+        from couchbase.exceptions import DocumentNotFoundException
+
+        async def retag(collection, key: str):
+            start, end, occurrences = spans[key]
+            return await collection.mutate_in(key, [
+                SD.upsert("startLine", start),
+                SD.upsert("endLine", end),
+                SD.upsert("occurrences", occurrences),
+            ])
+
+        result = BatchResult()
+        for key, outcome in (await self._run_batch(
+                collection_name, list(spans), retag, concurrency)).items():
+            if isinstance(outcome, DocumentNotFoundException):
+                result.missing.append(key)
+            elif isinstance(outcome, Exception):
+                result.failed[key] = outcome
+            else:
+                result.stored.append(key)
+        return result
+
+    async def lookup_spans(self, collection_name: str, keys: Iterable[str],
+                           concurrency: int = KV_CONCURRENCY) -> dict[str, tuple[int, int]]:
+        """Read just the line spans, without pulling content or a 768-float vector back."""
+        import couchbase.subdocument as SD
+        from couchbase.exceptions import DocumentNotFoundException
+
+        async def lookup(collection, key: str):
+            return await collection.lookup_in(key, [SD.get("startLine"), SD.get("endLine")])
+
+        spans: dict[str, tuple[int, int]] = {}
+        for key, outcome in (await self._run_batch(
+                collection_name, list(keys), lookup, concurrency)).items():
+            if isinstance(outcome, DocumentNotFoundException):
+                continue
+            if isinstance(outcome, Exception):
+                raise outcome
+            spans[key] = (outcome.content_as[int](0), outcome.content_as[int](1))
+        return spans
+
+    # -- prefix scan: the authority on what a file owns (P-INV-9, P3) ------------------
+
+    async def scan_keys(self, collection_name: str, prefix: str) -> list[str]:
+        """Every key under `prefix`, ids only.
+
+        Not a secondary index (P-INV-9): a stale index read during a delete strands orphaned
+        chunks permanently, because nothing will ever list them again. The KV scan reads the
+        current state of the data itself.
+
+        Cost (findings 0.9b): ~60 ms fixed (keys hash-distribute, so every scan fans out
+        over all 1,024 vbuckets) plus ~0.15 ms/key. Fine per changed file; a sync touching
+        hundreds of files should scan the whole collection once instead.
+        """
+        from couchbase.kv_range_scan import PrefixScan
+        from couchbase.options import ScanOptions
+
+        collection = await self.collection(collection_name)
+        try:
+            scan = collection.scan(PrefixScan(prefix), ScanOptions(ids_only=True))
+            return [result.id async for result in scan]
+        except Exception as exc:
+            raise await self.translate_timeout(collection_name, exc) from exc
+
+    async def scan_file_chunk_keys(self, collection_name: str, relative_path: str) -> list[str]:
+        """The chunks Couchbase actually holds for one file: the reconcile's authority."""
+        return await self.scan_keys(collection_name, k.chunk_key_prefix(relative_path))
+
+    async def scan_all_chunk_keys(self, collection_name: str) -> list[str]:
+        """Every chunk key in the collection, in one scan.
+
+        The batched alternative to per-file scans when a sync touches many files: one fixed
+        ~60 ms cost instead of one per file.
+        """
+        return await self.scan_keys(collection_name, k.CHUNK_PREFIX)
 
     async def query(self, statement: str, **options: Any) -> list[Any]:
         from couchbase.options import QueryOptions

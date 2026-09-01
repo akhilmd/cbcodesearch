@@ -1,0 +1,282 @@
+"""KV batches, sub-document retag and the prefix scan, live (spec §4, P-INV-8/9/10).
+
+Every test runs against the real cluster, because the behaviours that matter are the
+SDK's: which exception a duplicate insert raises, whether a scan sees a write that just
+landed, what a sub-doc mutation leaves untouched.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+
+import pytest
+
+from cbcodesearch.store import keys as k
+from cbcodesearch.store.couchbase import KV_CONCURRENCY, CollectionNotFound, StoreError
+from cbcodesearch.store.schema import Chunk
+
+
+def chunk_doc(path: str, content: str, start: int = 1, end: int = 5) -> tuple[str, dict]:
+    chunk = Chunk(relative_path=path, start_line=start, end_line=end, content=content,
+                  content_hash=k.chunk_hash(path, content), language="go",
+                  dense_vector=[0.1, 0.2], sparse_vector=[[7], [1.0]])
+    return k.chunk_key(path, content), chunk.to_document()
+
+
+@pytest.fixture
+async def collection(store, temp_collection_name):
+    await store.create_collection(temp_collection_name)
+    return temp_collection_name
+
+
+# -- insert: DocumentExists is a skip (P-INV-8) ----------------------------------------
+
+
+async def test_insert_many_stores_and_reports(store, collection):
+    documents = dict([chunk_doc("a.go", "one"), chunk_doc("a.go", "two")])
+    result = await store.insert_many(collection, documents)
+
+    assert sorted(result.stored) == sorted(documents)
+    assert result.skipped == [] and result.failed == {}
+    assert result.ok
+
+    fetched = await store.get_many(collection, documents)
+    assert len(fetched) == 2
+    assert {d["content"] for d in fetched.values()} == {"one", "two"}
+
+
+async def test_reinserting_the_same_content_is_a_skip_not_an_error(store, collection):
+    """P-INV-8. The key is derived from the content, so an existing key already holds the
+    bytes we were about to write, which is what makes re-indexing an unchanged tree nearly
+    free."""
+    documents = dict([chunk_doc("a.go", "one")])
+    await store.insert_many(collection, documents)
+
+    again = await store.insert_many(collection, documents)
+    assert again.skipped == list(documents)
+    assert again.stored == []
+    assert again.ok, "a skip must not read as a failure"
+
+
+async def test_a_partially_new_batch_reports_both_halves(store, collection):
+    """The mixed case is the normal one during an incremental sync, and the counts are
+    what the churn numbers are built from."""
+    first = dict([chunk_doc("a.go", "one")])
+    await store.insert_many(collection, first)
+
+    mixed = dict([chunk_doc("a.go", "one"), chunk_doc("a.go", "two"),
+                  chunk_doc("b.go", "three")])
+    result = await store.insert_many(collection, mixed)
+
+    assert len(result.skipped) == 1 and len(result.stored) == 2
+    assert set(result.skipped) == set(first)
+
+
+async def test_insert_into_a_missing_collection_is_typed(store):
+    with pytest.raises(CollectionNotFound):
+        await store.insert_many("code_absent_9999", dict([chunk_doc("a.go", "x")]))
+
+
+# -- replace: the revector path (P12) --------------------------------------------------
+
+
+async def test_replace_many_updates_in_place(store, collection):
+    key, document = chunk_doc("a.go", "one")
+    await store.insert_many(collection, {key: document})
+
+    revectored = dict(document, dense_vector=[0.9, 0.9], contentHash="different")
+    result = await store.replace_many(collection, {key: revectored})
+    assert result.stored == [key] and result.ok
+
+    stored = (await store.get_many(collection, [key]))[key]
+    assert stored["dense_vector"] == [0.9, 0.9]
+    assert stored["contentHash"] == "different"
+
+
+async def test_replacing_something_gone_is_reported_not_created(store, collection):
+    """A revector of a document that no longer exists means the reconcile's view is
+    stale; silently creating it would paper over that and resurrect deleted content."""
+    key, document = chunk_doc("a.go", "one")
+    result = await store.replace_many(collection, {key: document})
+
+    assert result.missing == [key]
+    assert result.stored == []
+    assert await store.get_many(collection, [key]) == {}, "nothing should have been created"
+
+
+# -- remove ----------------------------------------------------------------------------
+
+
+async def test_remove_many_and_the_already_gone_case(store, collection):
+    documents = dict([chunk_doc("a.go", "one"), chunk_doc("a.go", "two")])
+    await store.insert_many(collection, documents)
+
+    removed = await store.remove_many(collection, documents)
+    assert sorted(removed.stored) == sorted(documents)
+    assert await store.get_many(collection, documents) == {}
+
+    again = await store.remove_many(collection, documents)
+    assert sorted(again.missing) == sorted(documents)
+    assert again.ok, "re-driving a delete after a crash must not fail the sync"
+
+
+# -- retag: sub-document writes (P10) --------------------------------------------------
+
+
+async def test_retag_moves_spans_without_touching_content_or_vectors(store, collection):
+    """P10: a chunk that moved must not be re-embedded or re-keyed, nor keep stale line
+    numbers; every result below an edit would point at the wrong lines and drift further
+    with each edit."""
+    key, document = chunk_doc("a.go", "one", start=10, end=20)
+    await store.insert_many(collection, {key: document})
+
+    result = await store.retag_many(collection, {key: (110, 120, [[110, 120], [200, 210]])})
+    assert result.stored == [key] and result.ok
+
+    stored = (await store.get_many(collection, [key]))[key]
+    assert (stored["startLine"], stored["endLine"]) == (110, 120)
+    assert stored["occurrences"] == [[110, 120], [200, 210]]
+
+    # everything that defines identity or costs an embedding is untouched
+    assert stored["content"] == document["content"]
+    assert stored["contentHash"] == document["contentHash"]
+    assert stored["dense_vector"] == document["dense_vector"]
+    assert stored["sparse_vector"] == document["sparse_vector"]
+
+
+async def test_retagging_a_missing_chunk_is_reported(store, collection):
+    key, _ = chunk_doc("a.go", "one")
+    result = await store.retag_many(collection, {key: (1, 2, [[1, 2]])})
+    assert result.missing == [key]
+
+
+async def test_lookup_spans_reads_without_pulling_vectors_back(store, collection):
+    """The reconcile compares spans for thousands of chunks; fetching whole documents to
+    read two integers would pull every vector over the wire with them."""
+    key, document = chunk_doc("a.go", "one", start=10, end=20)
+    await store.insert_many(collection, {key: document})
+
+    spans = await store.lookup_spans(collection, [key, "c::dead::beef"])
+    assert spans == {key: (10, 20)}, "a missing key is omitted, not an error"
+
+
+# -- prefix scan: the authority (P-INV-9, P3) ------------------------------------------
+
+
+async def test_the_prefix_scan_returns_exactly_one_files_chunks(store, collection):
+    a_keys = {k.chunk_key("a.go", body) for body in ("one", "two", "three")}
+    b_keys = {k.chunk_key("b.go", body) for body in ("four", "five")}
+    documents = {}
+    for path, bodies in (("a.go", ("one", "two", "three")), ("b.go", ("four", "five"))):
+        for body in bodies:
+            key, document = chunk_doc(path, body)
+            documents[key] = document
+    await store.insert_many(collection, documents)
+
+    assert set(await store.scan_file_chunk_keys(collection, "a.go")) == a_keys
+    assert set(await store.scan_file_chunk_keys(collection, "b.go")) == b_keys
+    assert set(await store.scan_all_chunk_keys(collection)) == a_keys | b_keys
+
+
+async def test_an_empty_prefix_scan_is_empty_not_an_error(store, collection):
+    """The first sync of a file scans before anything exists, so this is the common
+    case, not an edge one."""
+    assert await store.scan_file_chunk_keys(collection, "never/written.go") == []
+
+
+async def test_the_scan_does_not_return_system_documents(store, collection):
+    """`__meta__` and friends must never look like chunks: they carry no vectors and would
+    break every consumer downstream."""
+    await store.ensure_meta(collection, "/repo")
+    key, document = chunk_doc("a.go", "one")
+    await store.insert_many(collection, {key: document})
+
+    keys = await store.scan_all_chunk_keys(collection)
+    assert keys == [key]
+    assert not any(k.is_system_key(key) for key in keys)
+
+
+async def test_the_scan_sees_a_delete_immediately(store, collection):
+    """The scan is the authority because it reads the data rather than an index that can
+    lag: a stale read during a delete would strand orphans nothing ever lists again."""
+    key, document = chunk_doc("a.go", "one")
+    await store.insert_many(collection, {key: document})
+    assert await store.scan_file_chunk_keys(collection, "a.go") == [key]
+
+    await store.remove_many(collection, [key])
+    assert await store.scan_file_chunk_keys(collection, "a.go") == []
+
+
+async def test_scan_on_a_missing_collection_is_typed(store):
+    with pytest.raises(CollectionNotFound):
+        await store.scan_all_chunk_keys("code_absent_9999")
+
+
+# -- batching, since the async SDK has no multi-ops (P-INV-35) -------------------------
+
+
+def test_the_async_sdk_really_has_no_multi_operations():
+    """P-INV-35, asserted so a future SDK that adds them is noticed rather than left
+    unused: our batches are bounded `gather`s only because there is no alternative."""
+    from acouchbase.collection import Collection as AsyncCollection
+    from couchbase.collection import Collection as SyncCollection
+
+    assert not [n for n in dir(AsyncCollection) if n.endswith("_multi")]
+    assert "insert_multi" in dir(SyncCollection), "the sync client does have them"
+
+
+async def test_concurrency_is_what_makes_a_batch_a_batch(store, collection):
+    """The number that justifies KV_CONCURRENCY. A sequential loop is the alternative,
+    and at 130k chunks the difference is the whole indexing budget."""
+    documents = {}
+    for i in range(200):
+        key, document = chunk_doc("bench.go", f"body-{i}")
+        documents[key] = document
+
+    started = time.monotonic()
+    result = await store.insert_many(collection, documents, concurrency=KV_CONCURRENCY)
+    batched = time.monotonic() - started
+    assert len(result.stored) == 200
+
+    await store.remove_many(collection, documents)
+
+    started = time.monotonic()
+    result = await store.insert_many(collection, documents, concurrency=1)
+    sequential = time.monotonic() - started
+    assert len(result.stored) == 200
+
+    print(f"\n200 inserts: concurrency={KV_CONCURRENCY} {batched * 1000:.0f}ms "
+          f"({200 / batched:.0f}/s) vs sequential {sequential * 1000:.0f}ms "
+          f"({200 / sequential:.0f}/s), {sequential / batched:.1f}x")
+    assert batched < sequential, "concurrency should help; if not, revisit KV_CONCURRENCY"
+
+
+async def test_a_failed_key_does_not_hide_behind_a_successful_batch(store, collection):
+    """`gather` with `return_exceptions` is easy to get wrong in the direction of
+    swallowing everything; a batch must report per-key outcomes."""
+    key, document = chunk_doc("a.go", "one")
+    oversized = {"huge": {"blob": "x" * (21 * 1024 * 1024)}, key: document}
+
+    result = await store.insert_many(collection, oversized)
+    assert "huge" in result.failed
+    assert key in result.stored, "the good key in the batch still landed"
+    assert not result.ok
+    with pytest.raises(StoreError, match="huge"):
+        result.raise_for_failures()
+
+
+async def test_batches_are_safe_to_run_concurrently(store, collection):
+    """Two servers inserting overlapping content-addressed documents: every key ends up
+    stored exactly once, and each caller sees a coherent stored/skipped split."""
+    documents = {}
+    for i in range(30):
+        key, document = chunk_doc("shared.go", f"body-{i}")
+        documents[key] = document
+
+    results = await asyncio.gather(*[store.insert_many(collection, documents)
+                                     for _ in range(3)])
+    assert sum(len(r.stored) for r in results) == 30, "each key inserted exactly once"
+    assert sum(len(r.skipped) for r in results) == 60
+    assert all(r.ok for r in results)
+    assert len(await store.scan_file_chunk_keys(collection, "shared.go")) == 30
