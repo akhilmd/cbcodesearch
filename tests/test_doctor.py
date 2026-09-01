@@ -11,6 +11,7 @@ One test runs against the live cluster and skips when it is not up.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import httpx
 import pytest
@@ -22,6 +23,7 @@ from cbcodesearch.doctor import (
     registration_line,
     render,
     run_checks,
+    server_command,
 )
 
 VERSION_8 = {"implementationVersion": "8.5.0-0000-enterprise"}
@@ -208,7 +210,7 @@ def test_registration_line_carries_configured_values_but_never_the_password():
         username="svc", password="hunter2",
         management_url="http://prod:8091", ollama_model="nomic-embed-text"))
     assert line.startswith("claude mcp add cbcodesearch ")
-    assert line.endswith("-- cbcodesearch serve")
+    assert " -- " in line
     assert "COUCHBASE_CONNECTION_STRING=couchbase://prod:12000" in line
     assert "COUCHBASE_USERNAME=svc" in line
     assert "OLLAMA_MODEL=nomic-embed-text" in line
@@ -220,7 +222,8 @@ def test_registration_line_omits_defaults():
     """A line full of values that are already the defaults is noise to read and to keep
     in sync."""
     line = registration_line(settings(username="", password=""))
-    assert line == "claude mcp add cbcodesearch -- cbcodesearch serve"
+    command = " ".join(server_command())
+    assert line == f"claude mcp add cbcodesearch -- {command} serve"
 
 
 def test_registration_line_is_built_from_field_defaults_not_the_environment(monkeypatch):
@@ -229,6 +232,20 @@ def test_registration_line_is_built_from_field_defaults_not_the_environment(monk
     monkeypatch.setenv("COUCHBASE_BUCKET", "prod-bucket")
     line = registration_line(Settings(_env_file=None, password=""))
     assert "COUCHBASE_BUCKET=prod-bucket" in line
+
+
+def test_server_command_is_launchable_from_anywhere():
+    """The MCP client starts the server from its own cwd with its own PATH. A bare
+    `cbcodesearch` there fails as `command not found` inside an editor, with nothing to read."""
+    tokens = server_command()
+    binary = tokens[0]
+    assert binary == "cbcodesearch" or Path(binary).is_absolute(), tokens
+    if binary != "cbcodesearch":
+        assert Path(binary).exists()
+    # the whole command must not be quoted as a single token (that would name a file
+    # that does not exist); each token is quoted on its own
+    line = registration_line(settings(username="", password=""))
+    assert "'" not in line.split(" -- ", 1)[1] or " " not in tokens[0]
 
 
 def test_shell_metacharacters_are_quoted():

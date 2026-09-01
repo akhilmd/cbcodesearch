@@ -15,7 +15,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import shlex
+import shutil
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
@@ -299,7 +302,29 @@ def registration_line(settings: Settings) -> str:
             env.append(f"--env {alias}={shlex.quote(str(value))}")
     if settings.password:
         env.append("--env COUCHBASE_PASSWORD=<your password>")
-    return "claude mcp add cbcodesearch " + (" ".join(env) + " " if env else "") + "-- cbcodesearch serve"
+    # quote per token: quoting the whole command would make `python -m cbcodesearch` one
+    # (nonexistent) filename
+    command = " ".join(shlex.quote(part) for part in server_command())
+    return "claude mcp add cbcodesearch " + (" ".join(env) + " " if env else "") + f"-- {command} serve"
+
+
+def server_command() -> list[str]:
+    """How to invoke this cbcodesearch from somewhere else.
+
+    A bare `cbcodesearch` only works if the install is on PATH, which it is not for a project
+    venv or a checkout. The MCP client launches the server from its own cwd and
+    environment, so an unqualified name fails at startup with only "command not found",
+    inside an editor. Prefer the name when PATH resolves to *this* install; otherwise
+    fall back to the absolute path of the running one.
+    """
+    installed = Path(sys.argv[0] or "").resolve()
+    on_path = shutil.which("cbcodesearch")
+    if on_path and installed.name == "cbcodesearch" and Path(on_path).resolve() == installed:
+        return ["cbcodesearch"]
+    if installed.name == "cbcodesearch" and installed.exists():
+        return [str(installed)]
+    # running as `python -m cbcodesearch`, or from a test: name the interpreter explicitly
+    return [sys.executable, "-m", "cbcodesearch"]
 
 
 async def run_checks(settings: Settings, client: httpx.AsyncClient | None = None) -> Report:
