@@ -31,6 +31,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -154,10 +155,21 @@ def single_arm_statement(keyspace: str, *, index: str, limit: int, where: str = 
     return arm(keyspace, vector=vector, limit=limit, where=where)
 
 
-def single_arm_score(position: int, weight: float) -> float:
-    """What `RECIPROCAL_FUSION` would produce for a lone arm, so a degraded search is scored
-    on the same scale as a fused one rather than on a raw distance."""
-    return weight / (RRF_PENALTY + position)
+def local_rrf(rankings: Sequence[Sequence[str]], weights: Sequence[float],
+              *, penalty: int = RRF_PENALTY) -> list[tuple[str, float]]:
+    """Weighted reciprocal-rank fusion, **0-based to match the server's** (P-INV-20):
+    rank 1 scores `weight/60`, not the textbook `weight/61`.
+
+    Scores are therefore comparable with `RECIPROCAL_FUSION`'s (findings 0.9b measured them
+    equal to 12 decimals), which makes the client path an A/B reference rather than a
+    lookalike. Ties are broken by id for determinism; the server's tie order is unspecified
+    (P-INV-26), so the agreement gate compares order only where scores differ.
+    """
+    scores: dict[str, float] = {}
+    for ranking, weight in zip(rankings, weights, strict=True):
+        for position, identifier in enumerate(ranking):
+            scores[identifier] = scores.get(identifier, 0.0) + weight / (penalty + position)
+    return sorted(scores.items(), key=lambda item: (-item[1], item[0]))
 
 
 def snippet_of(content: str, *, compact: bool = False,
@@ -257,27 +269,31 @@ async def search(query: str, *, root: str | Path, settings: Settings,
     if SPARSE_INDEX in arms:
         parameters["sq"] = sparse_pair
 
-    if len(arms) == 2:
+    # Three executions, one contract: `scored` is `(id, fused score)` best-first, and the
+    # statement that ran is the one whose plan was asserted (P-INV-24), cached so the
+    # guard costs one EXPLAIN per shape per collection per process.
+    if len(arms) == 2 and settings.fusion == "client":
+        scored = await _client_fusion(store, manager, keyspace, parameters,
+                                      settings=settings, arm_k=arm_k, fetch=fetch)
+    elif len(arms) == 2:
         statement = fusion_statement(
             keyspace, limit=fetch, arm_k=arm_k,
             weight_dense=settings.fusion_weight_dense,
             weight_sparse=settings.fusion_weight_sparse)
-        expect: tuple[str, ...] = (DENSE_INDEX, SPARSE_INDEX)
+        await manager.verify_once("search:fused", statement, expect=arms,
+                                  parameters=parameters)
+        rows = await store.query(statement, named_parameters=parameters)
+        scored = [(row["id"], row["score"]) for row in rows]
     else:
         statement = single_arm_statement(keyspace, index=arms[0], limit=max(arm_k, fetch))
-        expect = (arms[0],)
-
-    # P-INV-24: the statement that runs is the one whose plan was asserted. Cached: one
-    # EXPLAIN per shape per collection per process.
-    await manager.verify_once(f"search:{len(arms)}:{','.join(arms)}", statement,
-                              expect=expect, parameters=parameters)
-
-    rows = await store.query(statement, named_parameters=parameters)
-    weight = (settings.fusion_weight_dense if arms[0] == DENSE_INDEX
-              else settings.fusion_weight_sparse)
-    scored = [(row["id"], row["score"]) if "score" in row
-              else (row["id"], single_arm_score(position, weight))
-              for position, row in enumerate(rows)]
+        await manager.verify_once(f"search:arm:{arms[0]}", statement, expect=arms[0],
+                                  parameters=parameters)
+        rows = await store.query(statement, named_parameters=parameters)
+        weight = (settings.fusion_weight_dense if arms[0] == DENSE_INDEX
+                  else settings.fusion_weight_sparse)
+        # Fusing one list is the identity, so the degraded search goes through the same
+        # scorer and lands on the same scale as a fused result.
+        scored = local_rrf([[row["id"] for row in rows]], (weight,))[:fetch]
 
     hits = await _hydrate(store, collection, scored, limit=limit, compact=compact)
     return SearchResult(
@@ -285,6 +301,31 @@ async def search(query: str, *, root: str | Path, settings: Settings,
         arms=arms, fusion=settings.fusion if len(arms) == 2 else arms[0],
         duration_ms=(time.monotonic() - started) * 1000,
         last_sync_at=await _last_sync_at(store, collection))
+
+
+async def _client_fusion(store: CouchbaseStore, manager: IndexManager, keyspace: str,
+                         parameters: dict, *, settings: Settings, arm_k: int,
+                         fetch: int) -> list[tuple[str, float]]:
+    """Two parameterised arms in parallel, fused here (`CBCODESEARCH_FUSION=client`, §12.7).
+
+    The escape hatch for upstream immaturity, and the A/B reference for the server path:
+    the arm statements are the ones the server embeds in its CTE; only the vector binding
+    differs (`$qv`/`$sq` directly, since standalone arms can see parameters). A rank
+    disagreement between the two modes is therefore a fuser bug, not an arm difference.
+    """
+    dense_statement = single_arm_statement(keyspace, index=DENSE_INDEX, limit=arm_k)
+    sparse_statement = single_arm_statement(keyspace, index=SPARSE_INDEX, limit=arm_k)
+    await manager.verify_once(f"search:arm:{DENSE_INDEX}", dense_statement,
+                              expect=DENSE_INDEX, parameters={"qv": parameters["qv"]})
+    await manager.verify_once(f"search:arm:{SPARSE_INDEX}", sparse_statement,
+                              expect=SPARSE_INDEX, parameters={"sq": parameters["sq"]})
+    dense_rows, sparse_rows = await asyncio.gather(
+        store.query(dense_statement, named_parameters={"qv": parameters["qv"]}),
+        store.query(sparse_statement, named_parameters={"sq": parameters["sq"]}))
+    fused = local_rrf([[row["id"] for row in dense_rows],
+                       [row["id"] for row in sparse_rows]],
+                      (settings.fusion_weight_dense, settings.fusion_weight_sparse))
+    return fused[:fetch]
 
 
 async def _query_vectors(query: str, store: CouchbaseStore, collection: str,

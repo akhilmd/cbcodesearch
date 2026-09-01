@@ -27,6 +27,7 @@ from cbcodesearch.search.hybrid import (
     SearchHit,
     collapse_overlaps,
     fusion_statement,
+    local_rrf,
     search,
     single_arm_statement,
     snippet_of,
@@ -117,6 +118,7 @@ class FakeStore:
         }
         self.statements: list[tuple[str, dict]] = []
         self.explained: list[str] = []
+        self.hydrated: list[list[str]] = []
 
     def keyspace(self, name: str) -> str:
         return f"`cbcodesearch`.`_default`.`{name}`"
@@ -131,6 +133,8 @@ class FakeStore:
         return Meta.from_settings(self.settings, codebase_path, dimension, "test")
 
     async def get_many(self, collection, keys, concurrency=32):
+        keys = list(keys)
+        self.hydrated.append(keys)
         source = {**self.documents, **self.system}
         return {key: source[key] for key in keys if key in source}
 
@@ -146,6 +150,9 @@ class FakeStore:
             return [{"plan": {"~children": [{"#operator": "IndexScan3", "index": n}
                                             for n in named]}}]
         self.statements.append((statement, parameters))
+        if isinstance(self.rows, dict):
+            # Client fusion runs the arms separately, so the fake answers each by leg.
+            return list(self.rows["dense" if "dense_vector" in statement else "sparse"])
         return list(self.rows)
 
     @property
@@ -324,6 +331,115 @@ async def test_no_servable_index_is_an_error_rather_than_a_full_scan(tmp_path):
         await run(tmp_path, store=FakeStore(states={"ix_primary": ONLINE}))
 
 
+# -- client-side fusion (step 5.3) -----------------------------------------------------------
+
+
+def test_local_rrf_is_zero_based_and_weighted():
+    """P-INV-20: the server's RRF scores rank 1 as `weight/60`. Matching that exactly is
+    what lets the A/B gate compare scores instead of just orders."""
+    fused = dict(local_rrf([["a", "b"], ["b", "a"]], (2.0, 1.0)))
+    assert fused["a"] == pytest.approx(2.0 / 60 + 1.0 / 61)
+    assert fused["b"] == pytest.approx(2.0 / 61 + 1.0 / 60)
+
+
+def test_local_rrf_breaks_ties_by_id_so_the_order_is_deterministic():
+    fused = local_rrf([["b", "a"], ["a", "b"]], (1.0, 1.0))
+    assert [identifier for identifier, _ in fused] == ["a", "b"]
+    assert fused[0][1] == fused[1][1]
+
+
+def client_rows():
+    return {"dense": [{"id": "c::a"}, {"id": "c::b"}],
+            "sparse": [{"id": "c::b"}, {"id": "c::c"}]}
+
+
+def client_documents():
+    return {"c::a": chunk_document(1, "storage/lss.go"),
+            "c::b": chunk_document(2, "storage/tuner.go"),
+            "c::c": chunk_document(3, "storage/recovery.go")}
+
+
+async def test_client_fusion_runs_the_two_arms_and_fuses_here(tmp_path):
+    store = FakeStore(rows=client_rows(), documents=client_documents())
+    result, store = await run(tmp_path, store=store,
+                              settings=settings(CBCODESEARCH_FUSION="client"))
+
+    statements = [statement for statement, _ in store.statements]
+    assert len(statements) == 2
+    assert all("RECIPROCAL_FUSION" not in statement for statement in statements)
+    assert result.fusion == "client"
+    assert not result.degraded
+
+    # b is in both arms, so it wins; the scores are exactly the server's formula.
+    assert [hit.chunk_id for hit in result.hits] == ["c::b", "c::a", "c::c"]
+    assert [hit.score for hit in result.hits] == pytest.approx(
+        [1 / 61 + 1 / 60, 1 / 60, 1 / 61])
+
+
+async def test_client_arms_carry_only_their_own_vector(tmp_path):
+    """The dense arm must not receive $sq and vice versa: an unused parameter is how a
+    copy-paste later turns into a silently shared statement."""
+    store = FakeStore(rows=client_rows(), documents=client_documents())
+    await run(tmp_path, store=store, settings=settings(CBCODESEARCH_FUSION="client"))
+
+    by_statement = {("dense" if "dense_vector" in statement else "sparse"): parameters
+                    for statement, parameters in store.statements}
+    assert sorted(by_statement["dense"]) == ["qv"]
+    assert sorted(by_statement["sparse"]) == ["sq"]
+
+
+async def test_client_fusion_asserts_both_arm_plans_once(tmp_path):
+    store = FakeStore(rows=client_rows(), documents=client_documents())
+    embedder = FakeEmbedder()
+    configured = settings(CBCODESEARCH_FUSION="client")
+    for _ in range(3):
+        await search(QUERY, root=tmp_path, settings=configured, store=store,
+                     embedder=embedder)
+
+    assert len(store.explained) == 2
+    assert any("dense_vector" in statement for statement in store.explained)
+    assert any("sparse_vector" in statement for statement in store.explained)
+
+
+async def test_client_fusion_honours_the_configured_weights(tmp_path):
+    """The dial 5.5 sweeps must reach the fallback path too, or the tuned defaults would
+    quietly apply to one mode and not the other."""
+    store = FakeStore(rows=client_rows(), documents=client_documents())
+    result, _ = await run(tmp_path, store=store,
+                          settings=settings(CBCODESEARCH_FUSION="client",
+                                            CBCODESEARCH_FUSION_WEIGHT_DENSE="4.0",
+                                            CBCODESEARCH_FUSION_WEIGHT_SPARSE="0.01"))
+    # With dense this dominant, its order wins outright: a, then b, then sparse-only c.
+    # (At equal weights b, present in both arms, would win, so this is the dial moving.)
+    assert [hit.chunk_id for hit in result.hits] == ["c::a", "c::b", "c::c"]
+
+
+async def test_client_fusion_hydrates_no_more_than_the_overfetched_limit(tmp_path):
+    """The arms fetch arm_k ids each; without the cut, hydration reads up to 2×arm_k
+    documents over KV to display ten: the fat-row mistake P9 exists to prevent, one layer
+    down."""
+    rows = {"dense": [{"id": f"c::d{i}"} for i in range(100)],
+            "sparse": [{"id": f"c::s{i}"} for i in range(100)]}
+    documents = {f"c::d{i}": chunk_document(i, f"pkg/d{i}.go") for i in range(100)}
+    documents |= {f"c::s{i}": chunk_document(100 + i, f"pkg/s{i}.go") for i in range(100)}
+    _, store = await run(tmp_path, limit=10, settings=settings(CBCODESEARCH_FUSION="client"),
+                         store=FakeStore(rows=rows, documents=documents))
+
+    chunk_reads = [keys for keys in store.hydrated if not keys[0].startswith("__")]
+    assert len(chunk_reads) == 1
+    assert len(chunk_reads[0]) == 10 + OVERFETCH
+
+
+async def test_the_fusion_mode_does_not_change_a_degraded_search(tmp_path):
+    store = FakeStore(states={"ix_primary": ONLINE, DENSE_INDEX: ONLINE},
+                      rows=[{"id": "c::a"}])
+    result, store = await run(tmp_path, store=store,
+                              settings=settings(CBCODESEARCH_FUSION="client"))
+    assert len(store.statements) == 1
+    assert result.arms == (DENSE_INDEX,)
+    assert result.fusion == DENSE_INDEX
+
+
 # -- results ---------------------------------------------------------------------------------
 
 
@@ -491,3 +607,78 @@ async def test_live_results_are_bounded_in_size(live_stack):
                            embedder=embedder, limit=10, compact=True)
     assert sum(len(hit.snippet) for hit in compact.hits) < \
         sum(len(hit.snippet) for hit in result.hits)
+
+
+def score_groups(scored: list[tuple[str, float]]) -> list[tuple[float, frozenset[str]]]:
+    """Collapse a best-first `(id, score)` list into its distinct-score groups.
+
+    P-INV-26: the server's order *within* a tie is unspecified, so agreement between the
+    two fusion paths means equal group sequences: order compared only where scores differ,
+    membership where they do not. Scores are rounded to 12 decimals, where findings 0.9b
+    measured the two implementations equal.
+    """
+    groups: list[tuple[float, set[str]]] = []
+    for identifier, score in scored:
+        key = round(score, 12)
+        if groups and groups[-1][0] == key:
+            groups[-1][1].add(identifier)
+        else:
+            groups.append((key, {identifier}))
+    return [(score, frozenset(members)) for score, members in groups]
+
+
+async def test_live_server_and_client_fusion_agree_rank_for_rank(live_stack):
+    """The step 5.3 gate. Same arms, two fusers: the server's RECIPROCAL_FUSION against
+    our local_rrf, compared at the fusion level so hydration and overlap-collapse cannot
+    mask a disagreement. The client path has the specified tie-break, so it is the
+    reference; a mismatch outside a tie group means the server path is wrong."""
+    from cbcodesearch.search.hybrid import fusion_statement, local_rrf, single_arm_statement
+    from cbcodesearch.sparse.bm25 import encode_query
+    from cbcodesearch.store.stats import StatsStore
+
+    _, store, embedder, root = live_stack
+    collection = k.collection_name(root)
+    keyspace = store.keyspace(collection)
+    stats = await StatsStore(store, collection).read()
+    arm_k, limit = 100, 20
+
+    for query in ("reclaim log space below an offset",
+                  "how are tombstones purged during compaction", "lssCtx"):
+        qv = await embedder.embed_query(query)
+        sq = encode_query(query, df=stats.df,
+                          document_count=stats.document_count).as_pair()
+
+        server = await store.query(
+            fusion_statement(keyspace, limit=limit, arm_k=arm_k,
+                             weight_dense=1.0, weight_sparse=1.0),
+            named_parameters={"qv": qv, "sq": sq})
+        dense = await store.query(
+            single_arm_statement(keyspace, index=DENSE_INDEX, limit=arm_k),
+            named_parameters={"qv": qv})
+        sparse = await store.query(
+            single_arm_statement(keyspace, index=SPARSE_INDEX, limit=arm_k),
+            named_parameters={"sq": sq})
+        client = local_rrf([[row["id"] for row in dense],
+                            [row["id"] for row in sparse]], (1.0, 1.0))[:limit]
+
+        server_groups = score_groups([(row["id"], row["score"]) for row in server])
+        client_groups = score_groups(client)
+        # The limit can split the last tie group differently on each side; every group
+        # before it must match exactly, scores included.
+        comparable = min(len(server_groups), len(client_groups)) - 1
+        assert comparable >= 3, f"{query!r}: too few groups to say anything"
+        assert server_groups[:comparable] == client_groups[:comparable], query
+
+
+async def test_live_a_client_mode_search_stands_alone(live_stack):
+    """The escape hatch has to be a working search, not just a reference: same corpus,
+    same query, results worth reading."""
+    configured, store, embedder, root = live_stack
+    client_settings = configured.model_copy(update={"fusion": "client"})
+
+    result = await search("reclaim log space below an offset", root=root,
+                          settings=client_settings, store=store, embedder=embedder,
+                          limit=10)
+    assert result.fusion == "client"
+    assert len(result.hits) == 10
+    assert any("log" in hit.relative_path for hit in result.hits[:3])
