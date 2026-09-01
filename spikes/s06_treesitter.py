@@ -17,7 +17,7 @@ LANGS = {
     "python":     (Path(__file__).resolve().parent.parent
                    / ".venv/lib/python3.11/site-packages/couchbase", "*.py"),
     "typescript": (HOME/"mirrors/typescript-corpus", "*.ts"),
-    "java":       (HOME/"projects/monorepo/analytics/java-dcp-client/src/main/java", "*.java"),
+    "java":       (HOME/"mirrors/java-corpus", "*.java"),
     "rust":       (HOME/"mirrors/rust-corpus", "*.rs"),
 }
 def ok(l,d=""):   print(f"  \033[32mOK\033[0m   {l:<44} {d}")

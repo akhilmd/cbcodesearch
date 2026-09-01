@@ -20,6 +20,7 @@ identity is doing its job, and is the leading indicator for Phase 6's churn gate
 
 from __future__ import annotations
 
+import os
 import random
 import statistics
 import sys
@@ -33,10 +34,15 @@ from cbcodesearch.chunk.packer import PackCounters  # noqa: E402
 from cbcodesearch.scan import scan  # noqa: E402
 from cbcodesearch.store import keys as k  # noqa: E402
 
+#: The two corpora the gate is defined over. `CBCODESEARCH_GATE_CORPORA` adds more as
+#: `name=path` pairs, for a local run against another checkout.
 CORPORA = {
     "plasma": Path("~/mirrors/plasma").expanduser(),
     "kv_engine": Path("~/mirrors/kv_engine").expanduser(),
 }
+for _entry in filter(None, os.environ.get("CBCODESEARCH_GATE_CORPORA", "").split(",")):
+    _name, _, _path = _entry.partition("=")
+    CORPORA[_name.strip()] = Path(_path.strip()).expanduser()
 
 
 def read_text(path: Path) -> str | None:

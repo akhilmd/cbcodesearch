@@ -108,8 +108,8 @@ async def test_stdout_carried_only_json_rpc(tmp_path):
 
 
 def test_descriptions_steer_the_agent():
-    """Descriptions are product surface (§7.1): their wording is all an agent has when it
-    chooses between this tool and grep. Pin the load-bearing parts."""
+    """Descriptions are product surface (§7.1): wording measurably changes which tool an
+    agent reaches for. Pin the load-bearing parts."""
     assert "PREFER THIS OVER grep" in SEARCH_DESCRIPTION
     assert "Grep is still the better tool" in SEARCH_DESCRIPTION  # honest about limits
     assert "`index`" in SEARCH_DESCRIPTION  # names the remedy for a stale index

@@ -1,18 +1,18 @@
 """Document shapes and the schema version. [spec §4.2-4.6, §6.2]
 
 Six document types live in a collection: `chunk`, `file` (the manifest), `meta`, `stats`,
-`sync`, `lease`. Each is a dataclass with `to_document()` / `from_document()`, so the
+`sync`, `lease`. Each is a dataclass with `to_document()` / `from_document()` so the
 stored shape is defined in one place. Shapes built inline at write sites drift: a field
 gets added to a writer and forgotten in a reader.
 
-Two structural rules:
+Two rules are structural rather than stylistic:
 
-**Only chunks carry vectors.** `dense_vector` and `sparse_vector` appear on chunk documents
-and nowhere else, so the BHIVE indexes cover exactly the right documents: system documents
-are excluded by construction, not by a filter someone must remember to write.
+**Only chunks carry vectors.** `dense_vector` and `sparse_vector` appear on chunk
+documents and nowhere else, so the BHIVE indexes cover exactly the right document set:
+system documents are excluded by construction, not by a filter someone must remember.
 
 **Reserved words are declared, not avoided.** `language` is a SQL++ reserved word
-(P-INV-10) and is kept, since renaming it would make every stored document read oddly
+(P-INV-10) and is kept, because renaming it would make every stored document read oddly
 forever. It is listed in `RESERVED_FIELDS` so the query builders backtick it, and a test
 asserts that every reserved field name we write is in that list.
 """

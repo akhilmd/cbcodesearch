@@ -1,20 +1,20 @@
 """MCP tools on stdio. Thin: validate, call pipeline, shape the reply. [spec §7.1]
 
-The tool descriptions are **product surface, not documentation**. They are the only thing
-steering an agent between `search` and grep, so their wording decides which tool gets
-reached for. They say where grep is the better tool, because a description that oversells
-gets the tool used wrongly and then distrusted.
+The tool descriptions here are **product surface, not documentation**. They are the only
+thing steering an agent between `search` and grep, and wording changes measurably move
+which tool an agent reaches for. They say honestly where grep is the better tool: a
+description that oversells gets the tool used wrongly and then distrusted.
 
 On stdout (P-INV-1): two guards, and s11 measured that both are needed.
 
-- The SDK's `stdio_server()` claims fd 1 (dups the wire to a private descriptor, points
-  fd 1 at stderr), so raw `os.write(1)`, C libraries and child processes cannot corrupt
-  the protocol. It decides by checking `sys.stdout.buffer.fileno()`, so our proxy must be
-  **off** when the transport starts, or the server speaks JSON-RPC on stderr and answers
-  nothing.
-- The claim does not cover a buffered Python `print`, which sits in stdout's
+- The SDK's `stdio_server()` claims fd 1: it dups the wire to a private descriptor and
+  points fd 1 at stderr, so raw `os.write(1)`, C libraries and child processes cannot
+  corrupt the protocol. It decides to do this by checking `sys.stdout.buffer.fileno()`,
+  so our proxy must be **off** when the transport starts, or the server speaks JSON-RPC
+  on stderr and answers nothing.
+- That claim does not cover a buffered Python `print`, which sits in stdout's
   BufferedWriter until interpreter exit, after the claim is released and fd 1 is the wire
-  again. Measured: the stray print reached the client as a JSON parse error.
+  again. Measured: the stray print arrived at the client as a JSON parse error.
 
 So: release the proxy before the transport starts, and reinstall it from the lifespan,
 which runs inside the claim.
