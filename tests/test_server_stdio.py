@@ -83,14 +83,29 @@ async def test_a_call_is_answered_and_fails_honestly(tmp_path):
     """Not-implemented must be an error, not an empty result: an agent told 'no matches'
     would conclude the code does not exist and act on that."""
     async with serve_session(tmp_path) as (client, _, _):
-        result = await client.call_tool("search", {"query": "how are leases renewed"})
+        result = await client.call_tool("index", {})
 
         # A ToolError comes back as a RESULT flagged is_error, not a protocol error, so
         # the agent sees the text and can relay it. That is what we want.
         assert result.is_error is True
         message = result.content[0].text
         assert "not implemented yet" in message
-        assert "5.x" in message  # names the step, so the failure is diagnosable
+        assert "4.4" in message  # names the step, so the failure is diagnosable
+
+
+async def test_search_against_an_unreachable_stack_names_the_remedy(tmp_path):
+    """The session env has no Couchbase configuration on purpose: the first real tool
+    call must come back as an actionable error naming doctor, not a traceback and not
+    an empty result set."""
+    async with serve_session(tmp_path) as (client, _, _):
+        result = await client.call_tool("search", {"query": "how are leases renewed"})
+
+        assert result.is_error is True
+        message = result.content[0].text
+        # (The SDK prefixes ToolError text with "Error executing tool …: ".)
+        assert "cbcodesearch:" in message
+        assert "doctor" in message
+        assert "Traceback" not in message
 
 
 async def test_stdout_carried_only_json_rpc(tmp_path):
@@ -123,6 +138,100 @@ def test_descriptions_steer_the_agent():
                  DELETE_DESCRIPTION):
         assert "not implemented" not in text.lower(), (
             "the contract is final even when the behaviour is not")
+
+
+def test_format_search_result_is_locations_first_and_bounded():
+    """§8.7: the result shape is a product decision. Location and rank lead, the snippet
+    is indented under them, and the header carries what the agent needs to judge
+    freshness and degradation."""
+    from cbcodesearch.search.hybrid import SearchHit, SearchResult
+    from cbcodesearch.server import format_search_result
+
+    result = SearchResult(
+        query="compact the log", codebase_path="/repo", collection="code_x",
+        hits=[SearchHit(1, 0.033, "storage/lss.go", 10, 20, "go",
+                        "func Compact() {\n\treturn nil\n}", "c::a")],
+        arms=("ix_dense", "ix_sparse"), fusion="server", duration_ms=12.3,
+        last_sync_at="2026-09-01T10:00:00Z")
+    text = format_search_result(result)
+
+    assert '1 results for "compact the log" in /repo' in text
+    assert "dense+sparse" in text and "12 ms" in text
+    assert "index last synced 2026-09-01T10:00:00Z" in text
+    assert "1. storage/lss.go:10-20  [go]  score 0.0330" in text
+    assert "   func Compact() {" in text  # snippet indented under its location
+    assert "NOTE" not in text
+
+
+def test_format_search_result_flags_a_degraded_search():
+    from cbcodesearch.search.hybrid import SearchResult
+    from cbcodesearch.server import format_search_result
+
+    result = SearchResult(query="q", codebase_path="/repo", collection="code_x",
+                          hits=[], arms=("ix_dense",))
+    text = format_search_result(result)
+    assert "No results" in text
+
+
+def test_format_search_result_empty_names_the_filters_when_there_were_any():
+    """An agent whose over-narrow subtree found nothing must be told the filter is the
+    suspect: an empty answer teaches it the code does not exist."""
+    from cbcodesearch.search.hybrid import SearchResult
+    from cbcodesearch.server import format_search_result
+
+    result = SearchResult(query="q", codebase_path="/repo", collection="code_x")
+    assert "subtree" not in format_search_result(result)
+    assert "subtree" in format_search_result(result, filtered=True)
+
+
+def test_a_degraded_result_with_hits_carries_the_note():
+    from cbcodesearch.search.hybrid import SearchHit, SearchResult
+    from cbcodesearch.server import format_search_result
+
+    result = SearchResult(query="q", codebase_path="/repo", collection="code_x",
+                          hits=[SearchHit(1, 0.02, "a.go", 1, 2, "go", "x", "c::a")],
+                          arms=("ix_sparse",))
+    text = format_search_result(result)
+    assert "NOTE: one search leg is unavailable" in text
+
+
+async def test_live_search_over_the_real_transport(tmp_path):
+    """The whole product, end to end: a real client process asks the real server for
+    code, and the answer comes from the real cluster. Everything else in this file runs
+    unconfigured on purpose; this one loads .env.local and skips when the stack is not
+    here."""
+    import pytest
+
+    env_file = REPO / ".env.local"
+    corpus = Path("~/mirrors/plasma").expanduser()
+    if not env_file.is_file() or not corpus.is_dir():
+        pytest.skip("no .env.local, or the pinned corpus is not on this machine")
+
+    errlog_path = tmp_path / "stderr.log"
+    with errlog_path.open("w+") as errlog:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "cbcodesearch", "--env-file", str(env_file), "serve"],
+            cwd=str(REPO),
+            env=dict(os.environ),
+        )
+        async with (
+            stdio_client(params, errlog=errlog) as (read, write),
+            ClientSession(read, write) as client,
+        ):
+            await client.initialize()
+            result = await client.call_tool("search", {
+                "query": "how are tombstones purged during compaction",
+                "codebase": str(corpus),
+                "limit": 5,
+                "include": [".md"],
+            })
+
+    text = result.content[0].text
+    assert result.is_error is not True, text
+    assert 'results for "how are tombstones purged during compaction"' in text
+    assert ".md:" in text  # locations are path:start-end and honour the filter
+    assert "dense+sparse" in text
 
 
 def test_build_server_works_without_any_configuration():

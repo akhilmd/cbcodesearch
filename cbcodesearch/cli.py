@@ -105,7 +105,8 @@ def index_main(codebases: list[str], settings, *, rebuild: bool = False,
 
 
 def search_main(query: str, codebase: str, settings, *, limit: int = 10,
-                compact: bool = False) -> int:
+                compact: bool = False, subtree: str = "",
+                include: tuple[str, ...] = ()) -> int:
     """`cbcodesearch search <query>`. Results on stdout, one block per hit.
 
     The only way to see a search without an MCP harness, so it prints what the tool
@@ -123,7 +124,8 @@ def search_main(query: str, codebase: str, settings, *, limit: int = 10,
         try:
             await embedder.open()
             return await search(query, root=codebase, settings=settings, store=store,
-                                embedder=embedder, limit=limit, compact=compact)
+                                embedder=embedder, limit=limit, compact=compact,
+                                subtree=subtree, include=include)
         finally:
             await embedder.close()
             await store.close()
@@ -187,6 +189,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_search = sub.add_parser("search", help="search an indexed codebase")
     p_search.add_argument("query")
     p_search.add_argument("--codebase")
+    p_search.add_argument("--subtree", default="",
+                          help="restrict to a subtree, e.g. packages/core/")
+    p_search.add_argument("--include", action="append", default=[], metavar="EXT",
+                          help="restrict to a file extension (repeatable), e.g. .go")
     p_search.add_argument("--limit", type=int, default=10)
     p_search.add_argument("--compact", action="store_true",
                           help="locations plus one line of context, for a tight budget")
@@ -246,7 +252,9 @@ def main(argv: list[str] | None = None) -> int:
             # registry lookup. Resolving an omitted codebase across several indexed roots
             # is the MCP tool's problem (§7.1), not the CLI's.
             return search_main(args.query, args.codebase or ".", settings,
-                               limit=args.limit, compact=args.compact)
+                               limit=args.limit, compact=args.compact,
+                               subtree=args.subtree,
+                               include=tuple(args.include))
 
         from .doctor import main as doctor_main
 

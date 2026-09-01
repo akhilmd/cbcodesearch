@@ -102,11 +102,90 @@ whole embedding run. Destructive and not undoable: confirm with the user first.
 """
 
 _NOT_IMPLEMENTED = {
-    "search": "5.x",
     "index": "4.4",
     "status": "2.x",
     "delete": "2.x",
 }
+
+
+class Runtime:
+    """The shared clients behind the tools: one cluster connection, one Ollama client,
+    opened on the first call that needs them and held for the life of the process.
+
+    Lazy on purpose: `serve` must come up against a broken stack (or `doctor` could never
+    be reached); connecting at startup would turn a misconfiguration into a server that
+    dies before it can say what is wrong.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._store = None
+        self._embedder = None
+        self._lock = None
+
+    async def clients(self):
+        import asyncio
+
+        from .embed.ollama import OllamaEmbedder
+        from .store.couchbase import CouchbaseStore
+
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            if self._store is None:
+                store = CouchbaseStore(self.settings)
+                await store.open()
+                embedder = OllamaEmbedder(self.settings)
+                try:
+                    await embedder.open()
+                except BaseException:
+                    await store.close()
+                    raise
+                self._store, self._embedder = store, embedder
+            return self._store, self._embedder
+
+    async def close(self) -> None:
+        store, embedder = self._store, self._embedder
+        self._store = self._embedder = None
+        if embedder is not None:
+            await embedder.close()
+        if store is not None:
+            await store.close()
+
+
+def format_search_result(result, *, filtered: bool = False) -> str:
+    """The string the agent reads. Locations first, snippets bounded (§8.7).
+
+    An empty result says so in words (an empty string teaches the agent the code does not
+    exist) and names the filters when there were any, because an over-narrow `subtree` is
+    the usual reason a real thing is not found.
+    """
+    legs = "+".join(name.removeprefix("ix_") for name in result.arms)
+    if not result.hits:
+        message = f'No results for "{result.query}" in {result.codebase_path}.'
+        if filtered:
+            message += (" Filters were applied (subtree/include): "
+                        "try again without them.")
+        return message
+
+    header = (f'{len(result.hits)} results for "{result.query}" in '
+              f'{result.codebase_path} ({legs}, {result.duration_ms:.0f} ms')
+    if result.last_sync_at:
+        header += f", index last synced {result.last_sync_at}"
+    header += ")"
+    if result.degraded:
+        header += "\nNOTE: one search leg is unavailable (index building?); " \
+                  "results are from a single arm."
+
+    blocks = [header]
+    for hit in result.hits:
+        title = f"{hit.rank}. {hit.location}"
+        if hit.language:
+            title += f"  [{hit.language}]"
+        title += f"  score {hit.score:.4f}"
+        snippet = "\n".join(f"   {line}" for line in hit.snippet.splitlines())
+        blocks.append(f"{title}\n{snippet}" if snippet else title)
+    return "\n\n".join(blocks)
 
 
 def _todo(tool: str) -> ToolError:
@@ -170,9 +249,11 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         logging_setup.reinstall_guard()
         log.info("cbcodesearch %s serving on stdio (fusion=%s, model=%s)",
                  __version__, settings.fusion, settings.ollama_model)
+        runtime = Runtime(settings)
         try:
-            yield {"settings": settings}
+            yield {"settings": settings, "runtime": runtime}
         finally:
+            await runtime.close()
             log.info("cbcodesearch shutting down")
 
     server = MCPServer(
@@ -184,6 +265,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
 
     @server.tool(name="search", description=SEARCH_DESCRIPTION)
     async def search(
+        context: Context,
         query: str,
         codebase: str | None = None,
         subtree: str | None = None,
@@ -201,7 +283,30 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                 extension (".go"); anything else matches anywhere in the path ("pkg/").
             limit: how many results to return (1-50).
         """
-        raise _todo("search")
+        from .embed.ollama import EmbeddingError
+        from .search.hybrid import resolve_codebase
+        from .search.hybrid import search as hybrid_search
+        from .store.couchbase import StoreError
+
+        runtime: Runtime = context.request_context.lifespan_context["runtime"]
+        try:
+            store, embedder = await runtime.clients()
+            root = await resolve_codebase(store, codebase)
+            result = await hybrid_search(
+                query, root=root, settings=runtime.settings, store=store,
+                embedder=embedder, limit=limit, subtree=subtree or "",
+                include=tuple(include or ()))
+        except (StoreError, EmbeddingError) as exc:
+            # These carry their own remedy text (missing index, incompatible fingerprint,
+            # model unavailable).
+            raise ToolError(f"cbcodesearch: {exc}") from exc
+        except Exception as exc:
+            detail = str(exc) or type(exc).__name__
+            raise ToolError(
+                f"cbcodesearch: search failed ({detail}). The Couchbase or Ollama stack may be "
+                f"unreachable or misconfigured. Run `cbcodesearch doctor` to see which."
+            ) from exc
+        return format_search_result(result, filtered=bool(subtree or include))
 
     @server.tool(name="index", description=INDEX_DESCRIPTION)
     async def index(codebase: str | None = None, rehash: bool = False) -> str:

@@ -76,8 +76,55 @@ SNIPPET_MAX_LINES = 40
 COMPACT_MAX_CHARS = 160
 
 
+#: LIKE-pattern escape character. Deliberately not backslash: backslash is also the
+#: string-literal escape in SQL++, and escaping through two layers is correct on the day
+#: it is written and wrong after the first edit.
+LIKE_ESCAPE = "!"
+
+
 class SearchError(StoreError):
     """Search could not run. Always carries what to do about it."""
+
+
+def sql_string(value: str) -> str:
+    """A SQL++ string literal. Filters are inlined rather than parameterised because
+    parameters are invisible inside fusion arms (P-INV-25), the same reason the query
+    vectors ride a CTE, so quoting is load-bearing here, not hygiene."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+def like_prefix(value: str) -> str:
+    """`value` as a LIKE pattern matching exactly the strings that start with it.
+
+    `%` and `_` are wildcards, and `_` is *common* in code paths (`cmd/plasma_dump/`),
+    where unescaped it would quietly widen the filter to any character. Everything is
+    escaped with `!` and the caller appends `ESCAPE '!'`.
+    """
+    escaped = (value.replace(LIKE_ESCAPE, LIKE_ESCAPE * 2)
+               .replace("%", LIKE_ESCAPE + "%").replace("_", LIKE_ESCAPE + "_"))
+    return escaped + "%"
+
+
+def filter_clause(alias: str, *, subtree: str = "",
+                  include: Sequence[str] = ()) -> str:
+    """The WHERE fragment of one arm, or "" when there is nothing to filter.
+
+    Both fields are INCLUDE columns on both vector indexes (P-INV-27), which is what makes
+    these predicates run *inside* the ANN scan: a 1%-selective prefix returns a full result
+    set, measured faster than the unfiltered scan, not starved (findings 0.5). Never filter
+    here on a field not in INCLUDE: the same query would return zero rows with no error.
+    """
+    parts = []
+    if subtree:
+        pattern = like_prefix(k.nfc(subtree.lstrip("/").removeprefix("./")))
+        parts.append(f"{alias}.relativePath LIKE {sql_string(pattern)} "
+                     f"ESCAPE {sql_string(LIKE_ESCAPE)}")
+    if include:
+        # ".go" and "go" both mean .go files; stored extensions carry the dot (§4.2).
+        normalized = sorted({ext if ext.startswith(".") else "." + ext
+                             for ext in include if ext})
+        parts.append(f"{alias}.fileExtension IN [{', '.join(sql_string(e) for e in normalized)}]")
+    return " AND ".join(parts)
 
 
 @dataclass(frozen=True)
@@ -132,27 +179,36 @@ def fusion_options(*, limit: int, weight_dense: float, weight_sparse: float) -> 
 
 
 def fusion_statement(keyspace: str, *, limit: int, arm_k: int, weight_dense: float,
-                     weight_sparse: float, where: str = "") -> str:
+                     weight_sparse: float, subtree: str = "",
+                     include: Sequence[str] = ()) -> str:
     """The whole search, as one statement.
 
     The `WITH` clause is load-bearing: `$qv` and `$sq` are ordinary parameters outside the
     fusion and invisible inside it, so they are bound to `cqv` and `csq` here and referenced
-    by name in each arm (P-INV-25, findings 0.9b).
+    by name in each arm (P-INV-25, findings 0.9b). Filters live in **each arm's** WHERE:
+    there is no post-filter position in a fusion statement that would not starve the result.
     """
     options = fusion_options(limit=limit, weight_dense=weight_dense,
                              weight_sparse=weight_sparse)
-    dense = dense_arm(keyspace, vector="cqv", limit=arm_k, where=where)
-    sparse = sparse_arm(keyspace, vector="csq", limit=arm_k, where=where)
+    dense = dense_arm(keyspace, vector="cqv", limit=arm_k,
+                      where=filter_clause("d", subtree=subtree,
+                                          include=include))
+    sparse = sparse_arm(keyspace, vector="csq", limit=arm_k,
+                        where=filter_clause("s", subtree=subtree,
+                                            include=include))
     return (f"WITH cqv AS ($qv), csq AS ($sq) "
             f"SELECT f.* FROM RECIPROCAL_FUSION({options}, ({dense}), ({sparse})) AS f")
 
 
-def single_arm_statement(keyspace: str, *, index: str, limit: int, where: str = "") -> str:
+def single_arm_statement(keyspace: str, *, index: str, limit: int, subtree: str = "",
+                         include: Sequence[str] = ()) -> str:
     """One arm, run directly: the degradation when only one index is servable. Fusing one
     list is the identity, so the engine has nothing to do."""
     arm = dense_arm if index == DENSE_INDEX else sparse_arm
     vector = "$qv" if index == DENSE_INDEX else "$sq"
-    return arm(keyspace, vector=vector, limit=limit, where=where)
+    alias = "d" if index == DENSE_INDEX else "s"
+    return arm(keyspace, vector=vector, limit=limit,
+               where=filter_clause(alias, subtree=subtree, include=include))
 
 
 def local_rrf(rankings: Sequence[Sequence[str]], weights: Sequence[float],
@@ -222,11 +278,16 @@ def collapse_overlaps(hits: list[SearchHit]) -> list[SearchHit]:
 
 async def search(query: str, *, root: str | Path, settings: Settings,
                  store: CouchbaseStore, embedder: OllamaEmbedder,
-                 limit: int = 10, compact: bool = False) -> SearchResult:
+                 limit: int = 10, compact: bool = False, subtree: str = "",
+                 include: Sequence[str] = ()) -> SearchResult:
     """Search one indexed codebase.
 
     `store` and `embedder` are supplied open: a search must not pay for a connection, and
     the MCP server holds one for the life of the process.
+
+    `subtree` scopes to a subtree and `include` to file extensions or path fragments; both
+    are pushed into each ANN arm (findings 0.5), so a filtered search is a narrower scan
+    rather than a wider scan post-filtered down.
     """
     if limit < 1:
         # The engine validates this too, but its message arrives buried inside a generic
@@ -272,22 +333,29 @@ async def search(query: str, *, root: str | Path, settings: Settings,
     # Three executions, one contract: `scored` is `(id, fused score)` best-first, and the
     # statement that ran is the one whose plan was asserted (P-INV-24), cached so the
     # guard costs one EXPLAIN per shape per collection per process.
+    # A filtered statement plans differently (index spans join the vector scan), so it is
+    # a distinct shape to the plan-assertion cache.
+    filtered = ":filtered" if (subtree or include) else ""
     if len(arms) == 2 and settings.fusion == "client":
         scored = await _client_fusion(store, manager, keyspace, parameters,
-                                      settings=settings, arm_k=arm_k, fetch=fetch)
+                                      settings=settings, arm_k=arm_k, fetch=fetch,
+                                      subtree=subtree, include=include,
+                                      filtered=filtered)
     elif len(arms) == 2:
         statement = fusion_statement(
             keyspace, limit=fetch, arm_k=arm_k,
             weight_dense=settings.fusion_weight_dense,
-            weight_sparse=settings.fusion_weight_sparse)
-        await manager.verify_once("search:fused", statement, expect=arms,
+            weight_sparse=settings.fusion_weight_sparse,
+            subtree=subtree, include=include)
+        await manager.verify_once(f"search:fused{filtered}", statement, expect=arms,
                                   parameters=parameters)
         rows = await store.query(statement, named_parameters=parameters)
         scored = [(row["id"], row["score"]) for row in rows]
     else:
-        statement = single_arm_statement(keyspace, index=arms[0], limit=max(arm_k, fetch))
-        await manager.verify_once(f"search:arm:{arms[0]}", statement, expect=arms[0],
-                                  parameters=parameters)
+        statement = single_arm_statement(keyspace, index=arms[0], limit=max(arm_k, fetch),
+                                         subtree=subtree, include=include)
+        await manager.verify_once(f"search:arm:{arms[0]}{filtered}", statement,
+                                  expect=arms[0], parameters=parameters)
         rows = await store.query(statement, named_parameters=parameters)
         weight = (settings.fusion_weight_dense if arms[0] == DENSE_INDEX
                   else settings.fusion_weight_sparse)
@@ -304,8 +372,9 @@ async def search(query: str, *, root: str | Path, settings: Settings,
 
 
 async def _client_fusion(store: CouchbaseStore, manager: IndexManager, keyspace: str,
-                         parameters: dict, *, settings: Settings, arm_k: int,
-                         fetch: int) -> list[tuple[str, float]]:
+                         parameters: dict, *, settings: Settings, arm_k: int, fetch: int,
+                         subtree: str = "", include: Sequence[str] = (),
+                         filtered: str = "") -> list[tuple[str, float]]:
     """Two parameterised arms in parallel, fused here (`CBCODESEARCH_FUSION=client`, §12.7).
 
     The escape hatch for upstream immaturity, and the A/B reference for the server path:
@@ -313,11 +382,13 @@ async def _client_fusion(store: CouchbaseStore, manager: IndexManager, keyspace:
     differs (`$qv`/`$sq` directly, since standalone arms can see parameters). A rank
     disagreement between the two modes is therefore a fuser bug, not an arm difference.
     """
-    dense_statement = single_arm_statement(keyspace, index=DENSE_INDEX, limit=arm_k)
-    sparse_statement = single_arm_statement(keyspace, index=SPARSE_INDEX, limit=arm_k)
-    await manager.verify_once(f"search:arm:{DENSE_INDEX}", dense_statement,
+    dense_statement = single_arm_statement(keyspace, index=DENSE_INDEX, limit=arm_k,
+                                           subtree=subtree, include=include)
+    sparse_statement = single_arm_statement(keyspace, index=SPARSE_INDEX, limit=arm_k,
+                                            subtree=subtree, include=include)
+    await manager.verify_once(f"search:arm:{DENSE_INDEX}{filtered}", dense_statement,
                               expect=DENSE_INDEX, parameters={"qv": parameters["qv"]})
-    await manager.verify_once(f"search:arm:{SPARSE_INDEX}", sparse_statement,
+    await manager.verify_once(f"search:arm:{SPARSE_INDEX}{filtered}", sparse_statement,
                               expect=SPARSE_INDEX, parameters={"sq": parameters["sq"]})
     dense_rows, sparse_rows = await asyncio.gather(
         store.query(dense_statement, named_parameters={"qv": parameters["qv"]}),
@@ -382,3 +453,47 @@ async def _last_sync_at(store: CouchbaseStore, collection: str) -> str:
     documents = await store.get_many(collection, [k.SYNC_KEY])
     document = documents.get(k.SYNC_KEY)
     return document.get("lastSyncAt", "") if document else ""
+
+
+async def indexed_codebases(store: CouchbaseStore) -> list:
+    """The codebases **this machine** has indexed, straight from the cluster.
+
+    The collections are the registry (no separate list to fall out of date), and the
+    machine scoping is not a nicety: collection identity includes the machine, so another
+    laptop's `/Users/x/repo` on the same cluster is a different collection this machine
+    cannot re-derive a name for; offering it as searchable would be a lie.
+    """
+    import hashlib
+
+    mine = hashlib.sha256(k.machine_identity().encode("utf-8")).hexdigest()[:k.HASH_HEX]
+    found = []
+    for name in await store.list_collections():
+        if not name.startswith(k.COLLECTION_PREFIX):
+            continue
+        try:
+            meta = await store.read_meta(name)
+        except Exception as exc:  # noqa: BLE001  # one broken meta must not hide the rest
+            log.warning("unreadable __meta__ in %s: %s", name, exc)
+            continue
+        if meta is not None and meta.machine == mine:
+            found.append(meta)
+    return sorted(found, key=lambda meta: meta.codebase_path)
+
+
+async def resolve_codebase(store: CouchbaseStore, path: str | None) -> str:
+    """An explicit `codebase` wins; otherwise "the" codebase, if there is exactly one (§7.1).
+
+    Zero and several are both errors that say what to do, because the caller is an agent:
+    told nothing, it concludes the code does not exist and acts on that.
+    """
+    if path:
+        return path
+    indexed = await indexed_codebases(store)
+    if len(indexed) == 1:
+        return indexed[0].codebase_path
+    if not indexed:
+        raise SearchError("nothing is indexed on this machine yet: call index "
+                          "with the repository's absolute path first")
+    listing = ", ".join(meta.codebase_path for meta in indexed)
+    raise SearchError(f"{len(indexed)} codebases are indexed; pass `codebase` to say which "
+                      f"one: {listing}")

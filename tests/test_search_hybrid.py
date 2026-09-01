@@ -26,8 +26,11 @@ from cbcodesearch.search.hybrid import (
     SearchError,
     SearchHit,
     collapse_overlaps,
+    filter_clause,
     fusion_statement,
+    like_prefix,
     local_rrf,
+    resolve_codebase,
     search,
     single_arm_statement,
     snippet_of,
@@ -329,6 +332,148 @@ async def test_no_servable_index_is_an_error_rather_than_a_full_scan(tmp_path):
 
     with pytest.raises(IndexMissing):
         await run(tmp_path, store=FakeStore(states={"ix_primary": ONLINE}))
+
+
+# -- filters (step 5.4) ----------------------------------------------------------------------
+
+
+def test_a_subtree_becomes_a_sargable_like_inside_the_arm():
+    clause = filter_clause("d", subtree="packages/core/")
+    assert clause == "d.relativePath LIKE 'packages/core/%' ESCAPE '!'"
+
+
+def test_like_wildcards_in_a_real_path_are_escaped():
+    """`_` is a LIKE wildcard and a completely ordinary path character
+    (`cmd/plasma_dump/`); unescaped it quietly widens the filter to any character."""
+    assert like_prefix("cmd/plasma_dump/") == "cmd/plasma!_dump/%"
+    assert like_prefix("a%b") == "a!%b%"
+    assert like_prefix("a!b") == "a!!b%"
+
+
+def test_a_quote_in_a_filter_value_stays_inside_the_literal():
+    """Filters are inlined because parameters are invisible inside fusion arms
+    (P-INV-25), so the quoting is load-bearing, not hygiene."""
+    clause = filter_clause("d", subtree="pkg'; DROP COLLECTION x; --/")
+    assert "''" in clause
+    assert clause.count("'") % 2 == 0  # every quote opened is closed
+
+
+def test_extensions_are_normalized_deduplicated_and_sorted():
+    clause = filter_clause("s", include=("go", ".go", ".md", ""))
+    assert clause == "s.fileExtension IN ['.go', '.md']"
+
+
+def test_prefix_and_extensions_combine_with_and():
+    clause = filter_clause("d", subtree="src/", include=(".ts",))
+    assert clause == ("d.relativePath LIKE 'src/%' ESCAPE '!' "
+                      "AND d.fileExtension IN ['.ts']")
+
+
+def test_no_filters_is_no_clause():
+    assert filter_clause("d") == ""
+
+
+def test_a_leading_slash_or_dot_slash_is_stripped_from_the_prefix():
+    """Stored paths are root-relative; an absolute-looking prefix would match nothing,
+    silently."""
+    assert "LIKE 'src/%'" in filter_clause("d", subtree="/src/")
+    assert "LIKE 'src/%'" in filter_clause("d", subtree="./src/")
+
+
+def test_the_fused_statement_filters_inside_both_arms():
+    """P-INV-27 territory: the filter has to ride the ANN scan of each arm; there is no
+    post-filter position in a fusion statement that would not starve the result."""
+    statement = fusion_statement(KS, limit=15, arm_k=100, weight_dense=1.0,
+                                 weight_sparse=1.0, subtree="docs/",
+                                 include=(".md",))
+    assert statement.count("LIKE 'docs/%' ESCAPE '!'") == 2
+    assert statement.count("IN ['.md']") == 2
+    assert "WHERE d.relativePath" in statement and "WHERE s.relativePath" in statement
+
+
+async def test_a_filtered_search_sends_the_filter_and_verifies_its_own_shape(tmp_path):
+    store = FakeStore()
+    embedder = FakeEmbedder()
+    configured = settings()
+    await search(QUERY, root=tmp_path, settings=configured, store=store,
+                 embedder=embedder)
+    await search(QUERY, root=tmp_path, settings=configured, store=store,
+                 embedder=embedder, subtree="docs/")
+
+    unfiltered, filtered = (statement for statement, _ in store.statements)
+    assert "LIKE" not in unfiltered
+    assert "LIKE 'docs/%' ESCAPE '!'" in filtered
+    # A filtered statement plans differently, so it is its own entry in the plan cache.
+    assert len(store.explained) == 2
+
+
+async def test_client_fusion_filters_both_arms_too(tmp_path):
+    store = FakeStore(rows=client_rows(), documents=client_documents())
+    await run(tmp_path, store=store, settings=settings(CBCODESEARCH_FUSION="client"),
+              include=(".go",))
+    statements = [statement for statement, _ in store.statements]
+    assert len(statements) == 2
+    assert all("fileExtension IN ['.go']" in statement for statement in statements)
+
+
+class RegistryStore(FakeStore):
+    """`resolve_codebase` reads the registry: the collections and their `__meta__`."""
+
+    def __init__(self, metas: dict[str, object], **kwargs):
+        super().__init__(**kwargs)
+        self.metas = metas
+
+    async def list_collections(self):
+        return sorted([*self.metas, "_default"])
+
+    async def read_meta(self, name):
+        value = self.metas[name]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
+def meta_for(path: str, machine_suffix: str = "") -> Meta:
+    meta = Meta.from_settings(settings(), path, 4, "test")
+    if machine_suffix:
+        meta.machine = meta.machine[:-len(machine_suffix)] + machine_suffix
+    return meta
+
+
+async def test_an_explicit_path_wins_without_touching_the_registry():
+    assert await resolve_codebase(RegistryStore({}), "/repo") == "/repo"
+
+
+async def test_no_path_resolves_to_the_single_indexed_codebase():
+    store = RegistryStore({"code_aa": meta_for("/repo")})
+    assert await resolve_codebase(store, None) == "/repo"
+
+
+async def test_no_path_with_nothing_indexed_says_how_to_start():
+    with pytest.raises(SearchError) as raised:
+        await resolve_codebase(RegistryStore({}), None)
+    assert "index" in str(raised.value)
+
+
+async def test_no_path_with_several_indexed_lists_them():
+    store = RegistryStore({"code_aa": meta_for("/repo-a"), "code_bb": meta_for("/repo-b")})
+    with pytest.raises(SearchError) as raised:
+        await resolve_codebase(store, None)
+    assert "/repo-a" in str(raised.value) and "/repo-b" in str(raised.value)
+
+
+async def test_another_machines_collection_is_not_offered():
+    """Collection identity includes the machine: another laptop's /repo on this cluster
+    is not searchable from here, so offering it would be a lie."""
+    store = RegistryStore({"code_aa": meta_for("/repo"),
+                           "code_bb": meta_for("/other", machine_suffix="ffff")})
+    assert await resolve_codebase(store, None) == "/repo"
+
+
+async def test_one_unreadable_meta_does_not_hide_the_rest():
+    store = RegistryStore({"code_aa": KeyError("codebasePath"),
+                           "code_bb": meta_for("/repo")})
+    assert await resolve_codebase(store, None) == "/repo"
 
 
 # -- client-side fusion (step 5.3) -----------------------------------------------------------
@@ -682,3 +827,43 @@ async def test_live_a_client_mode_search_stands_alone(live_stack):
     assert result.fusion == "client"
     assert len(result.hits) == 10
     assert any("log" in hit.relative_path for hit in result.hits[:3])
+
+
+async def test_live_a_selective_prefix_returns_a_full_result_set(live_stack):
+    """The step 5.4 gate, on real data: docs/ holds 39 of plasma's 4,201 chunks (0.9%
+    selective, the same shape as the 0.5 spike). A post-filter would return almost
+    nothing; the pushed-down filter must fill the limit."""
+    configured, store, embedder, root = live_stack
+    result = await search("how compaction is triggered", root=root, settings=configured,
+                          store=store, embedder=embedder, limit=10, subtree="docs/")
+
+    assert len(result.hits) == 10, [hit.location for hit in result.hits]
+    assert all(hit.relative_path.startswith("docs/") for hit in result.hits)
+    assert result.arms == (DENSE_INDEX, SPARSE_INDEX)
+
+
+async def test_live_a_prefix_containing_a_like_wildcard_matches_only_itself(live_stack):
+    """`cmd/plasma_dump/` has a real `_` in it. Without escaping, LIKE would also accept
+    `plasmaXdump` (invisible over-matching); with it, every hit is under the real path."""
+    configured, store, embedder, root = live_stack
+    result = await search("dump tool", root=root, settings=configured, store=store,
+                          embedder=embedder, limit=10, subtree="cmd/plasma_dump/")
+
+    assert result.hits
+    assert all(hit.relative_path.startswith("cmd/plasma_dump/") for hit in result.hits)
+
+
+async def test_live_an_extension_filter_narrows_to_that_type(live_stack):
+    configured, store, embedder, root = live_stack
+    result = await search("purge ratio statistics", root=root, settings=configured,
+                          store=store, embedder=embedder, limit=10, include=("md",))
+
+    assert len(result.hits) == 10
+    assert all(hit.relative_path.endswith(".md") for hit in result.hits)
+
+
+async def test_live_a_prefix_matching_nothing_is_empty_not_an_error(live_stack):
+    configured, store, embedder, root = live_stack
+    result = await search("anything", root=root, settings=configured, store=store,
+                          embedder=embedder, limit=5, subtree="no/such/dir/")
+    assert result.hits == []
