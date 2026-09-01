@@ -199,6 +199,34 @@ def test_overlap_rides_in_the_embedded_text_and_not_in_identity():
     assert chunks[1].embedded_text.endswith(chunks[1].content)
 
 
+def test_the_overlap_budget_is_a_hard_bound_even_for_one_enormous_line():
+    """Regression found by the real pipeline in step 4.4, not by any unit test here.
+
+    Taking one whole line unconditionally (the old reading of "never return an empty overlap")
+    let a 2,500-character log line become the next chunk's overlap: 2,501 characters against a
+    300 budget, a 5,058-character embedded text, and **17 of 640 chunks silently dropped** for
+    exceeding the model's context. Quieter damage: the chunk's own meaning is outweighed by its
+    predecessor's inside the same vector.
+    """
+    long_line = "x" * 2500
+    units = [unit(1, 1, long_line, "first"), unit(2, 12, body(600, "b"), "second")]
+    chunks = packed(units, chunk_size=2600, overlap=300)
+
+    assert len(chunks) == 2, "the fixture must actually split, or there is no overlap"
+    assert 0 < len(chunks[1].overlap_prefix) <= 300 + 1  # +1 for the trailing newline
+    assert len(chunks[1].embedded_text) <= 2600 + 300 + 1
+    assert chunks[1].overlap_prefix.strip("\n") == "x" * 300
+
+
+def test_a_line_with_no_whitespace_still_gets_an_overlap():
+    """Base64 or a minified bundle. Advancing to a token boundary must not consume the whole
+    tail and return nothing."""
+    units = [unit(1, 1, "A" * 2000, "first"), unit(2, 12, body(600, "b"), "second")]
+    chunks = packed(units, chunk_size=2100, overlap=300)
+    assert len(chunks) == 2, "the fixture must actually split"
+    assert chunks[1].overlap_prefix.strip("\n") == "A" * 300
+
+
 def test_the_first_chunk_has_nothing_to_carry():
     chunks = packed([unit(1, 30, body(2400, "a")), unit(31, 60, body(2400, "b"))],
                     overlap=300)

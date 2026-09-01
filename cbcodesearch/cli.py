@@ -15,12 +15,93 @@ import sys
 from . import __version__, logging_setup
 
 _NOT_YET = {
-    "index": "4.4",
     "search": "5.x",
     "status": "1.3",
     "delete": "2.x",
     "bench": "8.x",
 }
+
+
+def _duration(seconds: float) -> str:
+    if seconds < 90:
+        return f"{seconds:.0f}s"
+    minutes, rest = divmod(int(seconds), 60)
+    return f"{minutes}m{rest:02d}s" if minutes < 90 else f"{minutes // 60}h{minutes % 60:02d}m"
+
+
+def index_main(codebases: list[str], settings, *, rebuild: bool = False,
+               rehash: bool = False) -> int:
+    """`cbcodesearch index <codebase>...`. Build an index for each codebase, in order.
+
+    Progress on one rewritten stderr line, the summary on stdout. A build takes minutes
+    to hours (measured ~7 min for plasma, ~2 h for a monorepo subset), so silence is not
+    an option: a user cannot tell a working build from a wedged one (§7.2).
+
+    In order rather than at once: embedding dominates the cost, so two roots against one
+    Ollama would only queue behind each other while doubling the memory the model needs
+    (§6).
+
+    `rehash` has nothing to re-hash until the sync lands (step 6.x).
+    """
+    import asyncio
+
+    from .embed.ollama import EmbeddingError
+    from .pipeline.indexer import IndexProgress, build_index
+    from .store.couchbase import StoreError
+
+    interactive = sys.stderr.isatty()
+
+    def show(progress: IndexProgress) -> None:
+        if not interactive:
+            return
+        eta = progress.eta_seconds
+        line = (f"  {progress.files_done}/{progress.files_total} files, "
+                f"{progress.chunks_seen} chunks, {progress.embedded} embedded"
+                f" ({progress.rate:.0f}/s)")
+        if eta is not None:
+            line += f", ~{_duration(eta)} left"
+        print(f"\r\033[K{line}", end="", file=sys.stderr, flush=True)
+
+    def fail(message: str) -> int:
+        if interactive:
+            print("\r\033[K", end="", file=sys.stderr)
+        print(f"cbcodesearch index: {message}", file=sys.stderr)
+        return 1
+
+    if not codebases:
+        codebases = [str(root) for root in settings.roots]
+        if not codebases:
+            return fail("pass a codebase, or set CBCODESEARCH_ROOTS")
+
+    for path in codebases:
+        try:
+            result = asyncio.run(build_index(path, settings, rebuild=rebuild,
+                                             on_progress=show))
+        except (EmbeddingError, StoreError) as exc:
+            # These carry their own remedy text by construction.
+            return fail(str(exc))
+        except FileNotFoundError:
+            return fail(f"no such directory: {path}")
+        except Exception as exc:  # noqa: BLE001
+            # Everything else is the stack being unreachable or misconfigured, and the
+            # SDK's own errors are unreadable (a bare `TimeoutError` with an empty message
+            # is the normal answer to a wrong address). `doctor` says which part is broken,
+            # so point at it rather than printing a traceback into a half-drawn line.
+            detail = str(exc) or type(exc).__name__
+            return fail(f"could not index {path} ({detail}). Run `cbcodesearch doctor` to check "
+                        "Couchbase, Ollama and the configuration")
+
+        if interactive:
+            print("\r\033[K", end="", file=sys.stderr)
+        print(f"indexed {result.codebase_path}")
+        print(f"  {result.summary()}")
+        print(f"  collection {result.collection}, {result.dimension} dimensions, "
+              f"{result.fingerprint}")
+        if result.failures:
+            print(f"  {len(result.failures)} files could not be read:")
+            for relative_path, reason in result.failures[:5]:
+                print(f"    {relative_path}: {reason}")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -43,7 +124,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("doctor", help="check Couchbase, Ollama and configuration")
 
     p_index = sub.add_parser("index", help="index codebases, or sync ones already indexed")
-    p_index.add_argument("codebases", nargs="*", metavar="codebase")
+    p_index.add_argument("codebases", nargs="*", metavar="codebase",
+                         help="a directory to index; none means every CBCODESEARCH_ROOTS entry")
     p_index.add_argument("--rebuild", action="store_true", help="drop and rebuild")
     p_index.add_argument("--rehash", action="store_true")
 
@@ -75,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     # Guard only the stdio transport: every other command legitimately writes to stdout.
     logging_setup.install(guard_stdout=(command == "serve"))
 
-    if command in ("serve", "doctor"):
+    if command in ("serve", "doctor", "index"):
         # Imported here, not at module scope: `--version` and `--help` must not pay for
         # the MCP SDK or the Couchbase client, nor be broken by a failure inside them.
         from .config import ValidationError_, load_settings
@@ -97,6 +179,10 @@ def main(argv: list[str] | None = None) -> int:
 
             serve(settings)
             return 0
+
+        if command == "index":
+            return index_main(args.codebases, settings, rebuild=args.rebuild,
+                              rehash=args.rehash)
 
         from .doctor import main as doctor_main
 

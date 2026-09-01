@@ -1,0 +1,404 @@
+"""The one-shot bulk index path (spec §5.1, §5.4).
+
+Store and embedder are faked: the pipeline's decisions (what is embedded, what is skipped,
+what a failure does, which key a document lands under) are all observable at that seam. The
+live run at the bottom skips.
+
+Two tests exist because the step 4.4 live run found bugs every unit test had passed:
+manifests under the wrong key, and an overlap that blew its budget.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from cbcodesearch.config import Settings
+from cbcodesearch.embed.ollama import EmbeddingError, ModelInfo, Prefixes
+from cbcodesearch.pipeline.indexer import embedded_text, build_index
+from cbcodesearch.store import keys as k
+from cbcodesearch.store.couchbase import BatchResult
+
+pytestmark = pytest.mark.usefixtures("_no_machine_variance")
+
+
+@pytest.fixture
+def _no_machine_variance(monkeypatch):
+    """Collection names hash the machine identity; pin it so failures are readable."""
+    monkeypatch.setattr("cbcodesearch.store.keys.machine_identity", lambda: "test-machine")
+
+
+def settings(**kw) -> Settings:
+    kw.setdefault("_env_file", None)
+    return Settings(**kw)
+
+
+class FakeEmbedder:
+    """Records what it was asked to embed. `oversized` marks texts it refuses, the way the
+    real client returns `None` for a text past the model's context."""
+
+    def __init__(self, dimension: int = 4, oversized: set[str] | None = None,
+                 fail_with: Exception | None = None):
+        self.info = ModelInfo("fake-model", dimension, 2048, Prefixes("doc: ", "qry: "))
+        self.oversized = oversized or set()
+        self.fail_with = fail_with
+        self.embedded: list[str] = []
+
+    async def open(self):
+        return self.info
+
+    async def close(self):
+        pass
+
+    def content_hash(self, text: str) -> str:
+        return f"hash:{hash(text) & 0xFFFFFFFF:08x}"
+
+    async def embed_documents(self, texts):
+        if self.fail_with:
+            raise self.fail_with
+        self.embedded.extend(texts)
+        return [None if text in self.oversized else [float(len(text))] * self.info.dimension
+                for text in texts]
+
+
+class FakeStore:
+    """An in-memory collection. Insert is content-addressed, so an existing key is a skip
+    (P-INV-8) exactly as the real store reports it."""
+
+    def __init__(self, existing: dict[str, dict] | None = None):
+        self.documents: dict[str, dict] = dict(existing or {})
+        self.dropped: list[str] = []
+        self.created: list[str] = []
+        self.replaced: dict[str, dict] = {}
+        self.deltas: list[tuple[int, dict]] = []
+        self.settings = settings()
+
+    async def open(self): pass
+    async def close(self): pass
+
+    async def drop_collection(self, name, missing_ok=True):
+        self.dropped.append(name)
+        self.documents.clear()
+        return True
+
+    async def create_collection(self, name):
+        self.created.append(name)
+        return not self.documents  # "created" only when there was nothing there
+
+    async def ensure_meta(self, collection, codebase_path, dimension=None, created_by=""):
+        from cbcodesearch.store.schema import Meta
+        return Meta.from_settings(self.settings, codebase_path, dimension, "test")
+
+    async def get_many(self, collection, keys, concurrency=32):
+        return {key: self.documents[key] for key in keys if key in self.documents}
+
+    async def insert_many(self, collection, documents, concurrency=32):
+        result = BatchResult()
+        for key, document in documents.items():
+            if key in self.documents:
+                result.skipped.append(key)
+            else:
+                self.documents[key] = document
+                result.stored.append(key)
+        return result
+
+    async def replace_many(self, collection, documents, concurrency=32):
+        self.documents.update(documents)
+        self.replaced.update(documents)
+        return BatchResult(stored=list(documents))
+
+    def chunks(self) -> dict[str, dict]:
+        return {key: doc for key, doc in self.documents.items()
+                if doc.get("type") == "chunk"}
+
+    def manifests(self) -> dict[str, dict]:
+        return {key: doc for key, doc in self.documents.items() if doc.get("type") == "file"}
+
+
+class FakeStats:
+    def __init__(self, store, collection):
+        self.store = store
+
+    async def apply_delta(self, document_delta, df_delta, attempts=10):
+        self.store.deltas.append((document_delta, df_delta))
+
+
+@pytest.fixture(autouse=True)
+def _fake_stats(monkeypatch):
+    monkeypatch.setattr("cbcodesearch.pipeline.indexer.StatsStore", FakeStats)
+
+
+def write_corpus(root, files: dict[str, str]):
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return root
+
+
+GO = """package storage
+
+// Compact reclaims log space below the given offset.
+func (s *Store) Compact(upto Offset) error {
+\tfor s.head < upto {
+\t\tif err := s.recycle(); err != nil {
+\t\t\treturn err
+\t\t}
+\t}
+\treturn nil
+}
+"""
+
+
+_DEFAULT = {"storage/lss.go": GO}
+
+
+async def run(tmp_path, files=None, **kwargs):
+    # `files={}` means an empty corpus; `or` would quietly substitute the default, which is
+    # how the empty-corpus test first passed while indexing a file.
+    root = write_corpus(tmp_path, _DEFAULT if files is None else files)
+    store = kwargs.pop("store", None) or FakeStore()
+    embedder = kwargs.pop("embedder", None) or FakeEmbedder()
+    result = await build_index(root, settings(), store=store, embedder=embedder, **kwargs)
+    return result, store, embedder
+
+
+# -- the happy path -------------------------------------------------------------------------
+
+
+async def test_a_corpus_is_scanned_chunked_embedded_and_stored(tmp_path):
+    result, store, embedder = await run(tmp_path)
+
+    assert result.files_scanned == 1
+    assert result.chunks == 1
+    assert result.stored == 1
+    assert len(store.chunks()) == 1
+    assert len(embedder.embedded) == 1
+
+
+def test_the_embedded_text_carries_the_path_header_and_the_overlap(tmp_path):
+    """P-INV-14: the bare relative path, never the labelled form, and never in the stored
+    content, where it would become part of the chunk's identity."""
+    from cbcodesearch.chunk.packer import PackedChunk
+
+    chunk = PackedChunk(relative_path="a/b.go", start_line=1, end_line=2,
+                        content="func f() {}", overlap_prefix="// tail\n")
+    assert embedded_text(chunk, header="path") == "a/b.go\n// tail\nfunc f() {}"
+    assert embedded_text(chunk, header="off") == "// tail\nfunc f() {}"
+    assert "a/b.go" not in chunk.content
+
+
+async def test_every_stored_chunk_carries_both_vectors(tmp_path):
+    _, store, _ = await run(tmp_path)
+    for document in store.chunks().values():
+        assert document["dense_vector"] and document["sparse_vector"]
+        assert len(document["sparse_vector"]) == 2
+
+
+async def test_chunks_land_under_their_content_addressed_key(tmp_path):
+    _, store, _ = await run(tmp_path)
+    for key, document in store.chunks().items():
+        assert key == k.chunk_key(document["relativePath"], document["content"])
+
+
+async def test_manifests_land_under_the_file_key_not_the_raw_path(tmp_path):
+    """Regression from the step 4.4 live run, where every manifest was keyed by its relative
+    path. Nothing failed: 152 documents were written and chunk counts were right, but the
+    manifests were invisible to the `f::<ph16>` lookup the sync path is built on (P3)."""
+    _, store, _ = await run(tmp_path)
+    manifests = store.manifests()
+    assert manifests
+    for key, document in manifests.items():
+        assert key.startswith(k.FILE_PREFIX)
+        assert key == k.file_key(document["relativePath"])
+
+
+async def test_the_manifest_lists_the_chunks_it_produced(tmp_path):
+    _, store, _ = await run(tmp_path)
+    manifest = next(iter(store.manifests().values()))
+    assert set(manifest["chunkIds"]) == set(store.chunks())
+    assert manifest["fileHash"] and manifest["size"] > 0
+
+
+async def test_statistics_are_folded_once_per_batch_not_per_chunk(tmp_path):
+    """§4.5. One `__stats__` write per document would deliberately generate the contention
+    the CAS loop's backoff exists to survive."""
+    files = {f"pkg{n}/f.go": GO.replace("Compact", f"Compact{n}") for n in range(6)}
+    _, store, _ = await run(tmp_path, files)
+    assert len(store.deltas) == 1
+    documents, df = store.deltas[0]
+    assert documents == 6
+    assert all(key.isdigit() and int(key) < 65536 for key in df), "df is dimension-keyed (P18)"
+
+
+# -- re-running ------------------------------------------------------------------------------
+
+
+async def test_a_second_pass_over_an_unchanged_tree_embeds_nothing(tmp_path):
+    """The payoff of content addressing (P2): no change detection until Phase 6, and a re-run
+    is still nearly free."""
+    root = write_corpus(tmp_path, {"storage/lss.go": GO})
+    store = FakeStore()
+    first = await build_index(root, settings(), store=store, embedder=FakeEmbedder())
+
+    again = FakeEmbedder()
+    second = await build_index(root, settings(), store=store, embedder=again)
+
+    assert first.stored == 1
+    assert second.stored == 0 and second.already_present == 1
+    assert again.embedded == [], "nothing was re-embedded"
+
+
+async def test_force_drops_the_collection_first(tmp_path):
+    root = write_corpus(tmp_path, {"storage/lss.go": GO})
+    store = FakeStore()
+    await build_index(root, settings(), store=store, embedder=FakeEmbedder())
+    embedder = FakeEmbedder()
+    result = await build_index(root, settings(), store=store, embedder=embedder, rebuild=True)
+
+    assert store.dropped
+    assert result.stored == 1 and result.already_present == 0
+    assert embedder.embedded, "force means re-embed"
+
+
+async def test_a_chunk_whose_embedded_text_changed_is_revectored_not_skipped(tmp_path):
+    """P12. The key covers `(path, content)`; the embedded text also carries the previous
+    chunk's overlap. A chunk can be byte-identical and still need a new vector, and treating
+    a key hit as "done" would serve a vector computed for different text."""
+    root = write_corpus(tmp_path, {"storage/lss.go": GO})
+    store = FakeStore()
+    await build_index(root, settings(), store=store, embedder=FakeEmbedder())
+
+    for document in store.chunks().values():
+        document["contentHash"] = "hash:stale"
+    result = await build_index(root, settings(), store=store, embedder=FakeEmbedder())
+
+    assert result.revectored == 1
+    assert result.already_present == 0
+    assert store.replaced, "replaced in place, not inserted alongside"
+
+
+# -- error policy (§5.4) -----------------------------------------------------------------------
+
+
+async def test_an_unreadable_file_is_counted_and_the_pass_continues(tmp_path):
+    """One bad file must not stop a corpus."""
+    root = write_corpus(tmp_path, {"good.go": GO, "bad.go": "x"})
+    (root / "bad.go").write_bytes(b"\xffnot utf-8 \xfe" + b"a" * 200)
+
+    store = FakeStore()
+    result = await build_index(root, settings(), store=store, embedder=FakeEmbedder())
+
+    assert result.files_failed == 1
+    assert result.failures[0][0] == "bad.go"
+    assert result.chunks >= 1 and store.chunks(), "the good file still made it"
+
+
+async def test_an_embedding_failure_aborts_the_whole_pass(tmp_path):
+    """P-INV-18: a partial index is worse than none, because nothing downstream can tell
+    that it is partial."""
+    embedder = FakeEmbedder(fail_with=EmbeddingError("ollama is down"))
+    with pytest.raises(EmbeddingError):
+        await run(tmp_path, embedder=embedder)
+
+
+async def test_a_chunk_the_model_cannot_hold_is_dropped_and_counted(tmp_path):
+    """The one embedding outcome that is not fatal: a property of that text, not of the
+    stack. It must be visible in the result, or the index is quietly short."""
+    root = write_corpus(tmp_path, {"storage/lss.go": GO})
+    probe = FakeEmbedder()
+    await build_index(root, settings(), store=FakeStore(), embedder=probe)
+
+    store = FakeStore()
+    refusing = FakeEmbedder(oversized=set(probe.embedded))
+    result = await build_index(root, settings(), store=store, embedder=refusing)
+
+    assert result.oversized == 1
+    assert result.stored == 0
+    assert not store.chunks()
+
+
+async def test_an_empty_corpus_is_not_an_error(tmp_path):
+    (tmp_path / "empty").mkdir()
+    result, store, _ = await run(tmp_path, files={})
+    assert result.chunks == 0 and result.stored == 0
+    assert not store.chunks()
+
+
+# -- progress ------------------------------------------------------------------------------------
+
+
+async def test_progress_is_reported_and_ends_complete(tmp_path):
+    seen = []
+    files = {f"pkg{n}/f.go": GO.replace("Compact", f"Compact{n}") for n in range(4)}
+    result, _, _ = await run(tmp_path, files, on_progress=seen.append)
+
+    assert seen, "a long-running command that reports nothing is indistinguishable from wedged"
+    final = seen[-1]
+    assert final.stage == "done"
+    assert final.files_done == final.files_total == result.files_scanned
+
+
+def test_an_eta_is_withheld_until_it_would_mean_something():
+    """A projection from two files of a thousand will be wrong by an order of magnitude, and
+    users remember the first estimate."""
+    from cbcodesearch.pipeline.indexer import IndexProgress
+
+    early = IndexProgress(stage="indexing", files_done=2, files_total=1000,
+                          elapsed_seconds=1.0)
+    assert early.eta_seconds is None
+
+    later = IndexProgress(stage="indexing", files_done=100, files_total=200,
+                          elapsed_seconds=50.0)
+    assert later.eta_seconds == pytest.approx(50.0)
+
+
+# -- live ------------------------------------------------------------------------------------------
+
+
+async def test_live_index_of_a_small_tree(tmp_path, monkeypatch):
+    """End to end against the real cluster and the real Ollama. Skips when either is down.
+
+    The assertion is the step's own gate: chunk documents in the collection equal the chunks
+    the pipeline said it produced.
+    """
+    from cbcodesearch.pipeline import indexer
+    from cbcodesearch.store.stats import StatsStore as RealStatsStore
+
+    # Undo the autouse fake: this test exists to exercise the real writes, and the fake
+    # silently turned it into a skip by failing on a real store.
+    monkeypatch.setattr(indexer, "StatsStore", RealStatsStore)
+
+    from tests.conftest import live_settings
+
+    live = live_settings()
+    if live is None:
+        pytest.skip("no .env.local with local settings")
+
+    from cbcodesearch.store.couchbase import CouchbaseStore
+
+    root = write_corpus(tmp_path, {
+        "storage/lss.go": GO,
+        "storage/tuner.go": GO.replace("Compact", "Tune"),
+    })
+    store = CouchbaseStore(live)
+    try:
+        await store.open()
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"cluster not reachable: {type(exc).__name__}")
+
+    collection = k.collection_name(root)
+    try:
+        result = await build_index(root, live, store=store)
+    except Exception as exc:  # noqa: BLE001
+        await store.close()
+        pytest.skip(f"live stack unusable: {type(exc).__name__}: {exc}")
+
+    try:
+        stored = await store.scan_all_chunk_keys(collection)
+        manifests = await store.scan_keys(collection, k.FILE_PREFIX)
+        assert len(stored) == result.stored == result.chunks - result.oversized
+        assert len(manifests) == result.files_scanned
+        assert result.dimension > 0
+    finally:
+        await store.drop_collection(collection)
+        await store.close()

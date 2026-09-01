@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 
@@ -9,12 +10,13 @@ import cbcodesearch
 from cbcodesearch.cli import build_parser
 
 
-def run_cli(*args: str) -> subprocess.CompletedProcess:
+def run_cli(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-m", "cbcodesearch", *args],
         capture_output=True,
         text=True,
         check=False,
+        env={**os.environ, **(env or {})},
     )
 
 
@@ -42,9 +44,19 @@ def test_no_arguments_defaults_to_serve():
 
 
 def test_unimplemented_commands_say_which_step_implements_them():
-    proc = run_cli("index", "/tmp")
+    proc = run_cli("search", "anything")
     assert proc.returncode == 2
-    assert "not implemented yet (lands in step 4.4)" in proc.stderr
+    assert "not implemented yet (lands in step 5.x)" in proc.stderr
+
+
+def test_index_against_an_unreachable_stack_is_one_line_not_a_traceback():
+    """The same contract doctor holds itself to. The SDK's answer to a wrong address is a bare
+    `TimeoutError` with an empty message, the least useful thing to show a user while a
+    progress line is half-drawn."""
+    proc = run_cli("index", "/tmp", env={"COUCHBASE_CONNECTION_STRING": "couchbase://127.0.0.1:1"})
+    assert proc.returncode == 1
+    assert "Traceback" not in proc.stderr
+    assert "cbcodesearch doctor" in proc.stderr
 
 
 def test_every_documented_command_parses():

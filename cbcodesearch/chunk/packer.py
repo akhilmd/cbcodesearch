@@ -246,8 +246,14 @@ def _with_overlap(relative_path: str, runs: list[_Run], overlap: int) -> list[Pa
 def _tail_lines(text: str, budget: int) -> str:
     """The last whole lines of `text` fitting in `budget`, with a trailing newline.
 
-    Line-aligned rather than character-aligned: a tail that starts mid-token embeds a
-    fragment of an identifier, which is noise in both the dense and the sparse leg.
+    Line-aligned: a tail starting mid-token embeds an identifier fragment, noise in both legs.
+
+    The budget is a hard bound even for a single oversized line. Always taking one whole line
+    (the old reading of "never return an empty overlap") let a 2,500-character log line become
+    the next chunk's overlap: 2,501 characters against a 300 budget, a 5,058-character embedded
+    text, and 17 of 640 chunks silently dropped for exceeding the model's context (step 4.4).
+    It also swamps the chunk's meaning with its predecessor's. Such a line is a log or minified
+    blob, where cutting inside a token costs little; losing the chunk costs everything.
     """
     lines = text.split("\n")
     taken: list[str] = []
@@ -257,7 +263,25 @@ def _tail_lines(text: str, budget: int) -> str:
         if taken and size > budget:
             break
         taken.append(line)
-    return "\n".join(reversed(taken)) + "\n" if taken else ""
+    if not taken:
+        return ""
+    tail = "\n".join(reversed(taken))
+    if len(tail) > budget:
+        tail = _tail_characters(tail, budget)
+    return tail + "\n" if tail else ""
+
+
+def _tail_characters(text: str, budget: int) -> str:
+    """The last `budget` characters, advanced past a nearby token boundary if there is one.
+
+    Only reached for a single line longer than the whole overlap budget. Skipping to the next
+    whitespace keeps the tail from opening mid-identifier, but only when that costs a small
+    part of the budget; otherwise a line with no whitespace (base64, a minified bundle) would
+    return nothing and lose the overlap entirely.
+    """
+    tail = text[-budget:]
+    boundary = tail.find(" ")
+    return tail[boundary + 1:] if 0 <= boundary <= budget // 4 else tail
 
 
 def _collapse_duplicates(chunks: list[PackedChunk], stats: PackStats) -> list[PackedChunk]:
