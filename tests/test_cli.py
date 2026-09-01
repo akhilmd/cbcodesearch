@@ -50,10 +50,19 @@ def test_unimplemented_commands_say_which_step_implements_them():
 
 
 def test_index_against_an_unreachable_stack_is_one_line_not_a_traceback():
-    """The same contract doctor holds itself to. The SDK's answer to a wrong address is a bare
-    `TimeoutError` with an empty message, the least useful thing to show a user while a
-    progress line is half-drawn."""
-    proc = run_cli("index", "/tmp", env={"COUCHBASE_CONNECTION_STRING": "couchbase://127.0.0.1:1"})
+    proc = run_cli("index", "/tmp",
+                   env={"COUCHBASE_CONNECTION_STRING": "couchbase://127.0.0.1:1"})
+    assert proc.returncode == 1
+    assert "Traceback" not in proc.stderr
+    assert "cbcodesearch index:" in proc.stderr
+
+
+def test_a_first_index_against_an_unreachable_stack_names_doctor():
+    """The same contract doctor holds itself to. The SDK's answer to a wrong address is a
+    bare `TimeoutError` with an empty message, the least useful thing to show a user
+    while a progress line is half-drawn."""
+    proc = run_cli("index", "/tmp", "--rebuild",
+                   env={"COUCHBASE_CONNECTION_STRING": "couchbase://127.0.0.1:1"})
     assert proc.returncode == 1
     assert "Traceback" not in proc.stderr
     assert "cbcodesearch doctor" in proc.stderr

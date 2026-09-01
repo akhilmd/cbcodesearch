@@ -71,6 +71,7 @@ class FakeStore:
         self.dropped: list[str] = []
         self.created: list[str] = []
         self.replaced: dict[str, dict] = {}
+        self.upserted: dict[str, dict] = {}
         self.deltas: list[tuple[int, dict]] = []
         self.settings = settings()
 
@@ -106,6 +107,11 @@ class FakeStore:
     async def replace_many(self, collection, documents, concurrency=32):
         self.documents.update(documents)
         self.replaced.update(documents)
+        return BatchResult(stored=list(documents))
+
+    async def upsert_many(self, collection, documents, concurrency=32):
+        self.upserted.update(documents)
+        self.documents.update(documents)
         return BatchResult(stored=list(documents))
 
     def chunks(self) -> dict[str, dict]:
@@ -319,6 +325,70 @@ async def test_a_chunk_whose_embedded_text_changed_is_revectored_not_skipped(tmp
 
 
 # -- error policy (§5.4) -----------------------------------------------------------------------
+
+
+MULTI_CHUNK = "\n".join(GO.replace("Compact", f"Compact{index}") for index in range(6))
+
+
+async def test_progress_is_durable_per_file_not_only_at_the_end(tmp_path):
+    """Step 6.3: a manifest is written as soon as *its* chunks are, so a killed pass
+    leaves finished files finished. Written at the end of the pass instead, they would all
+    die with the process and the restart would re-embed the whole corpus."""
+    root = write_corpus(tmp_path, {f"pkg{index}/file.go": MULTI_CHUNK
+                                   for index in range(3)})
+
+    class DyingStore(FakeStore):
+        """Fails the third batch, the way a process dies in the middle of one."""
+
+        def __init__(self):
+            super().__init__()
+            self.inserts = 0
+
+        async def insert_many(self, collection, documents, concurrency=32):
+            self.inserts += 1
+            if self.inserts == 3:
+                raise RuntimeError("SIGKILL")
+            return await super().insert_many(collection, documents, concurrency)
+
+    store = DyingStore()
+    # A flush size that does *not* divide a file's chunk count, so a file is always
+    # half-written when a flush returns. Equal sizes would hide the bug this pins: a
+    # manifest may only be written once the flush covering its *last* chunk has landed.
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr("cbcodesearch.pipeline.indexer.FLUSH_CHUNKS", 4)
+    try:
+        with pytest.raises(RuntimeError):
+            await build_index(root, settings(chunk_size=300), store=store,
+                                 embedder=FakeEmbedder())
+    finally:
+        monkeypatch.undo()
+
+    manifests = store.manifests()
+    assert manifests, "a killed pass lost every file it had already finished"
+    claimed = {key for document in manifests.values() for key in document["chunkIds"]}
+    assert claimed <= set(store.chunks()), \
+        "a manifest claims chunks that were never written; the fast path would skip them"
+
+
+async def test_a_manifest_waits_for_the_flush_that_covers_its_last_chunk(tmp_path):
+    """The same rule stated positively, without a crash: after the pass, every file has a
+    manifest and every chunk it claims is there."""
+    root = write_corpus(tmp_path, {f"pkg{index}/file.go": MULTI_CHUNK
+                                   for index in range(3)})
+    store = FakeStore()
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr("cbcodesearch.pipeline.indexer.FLUSH_CHUNKS", 4)
+    try:
+        result = await build_index(root, settings(chunk_size=300), store=store,
+                                      embedder=FakeEmbedder())
+    finally:
+        monkeypatch.undo()
+
+    manifests = store.manifests()
+    assert len(manifests) == 3
+    claimed = {key for document in manifests.values() for key in document["chunkIds"]}
+    assert claimed == set(store.chunks()) and len(claimed) == result.chunks
 
 
 async def test_an_unreadable_file_is_counted_and_the_pass_continues(tmp_path):

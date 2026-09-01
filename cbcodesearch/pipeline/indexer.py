@@ -261,7 +261,14 @@ async def _run(root: Path, settings: Settings, store: CouchbaseStore,
             last_report = now
 
     buffer: list[tuple[PackedChunk, str]] = []
-    manifests: dict[str, dict] = {}
+    # Manifests waiting for their chunks to be durable, as
+    # `(key, document, chunks_flushed_before_this_file_is_complete)`. A manifest written
+    # before its chunks would let a resumed pass take the fast path over a file whose
+    # chunks were never stored, so it goes out only once the flush covering it has
+    # returned. Step 6.3: this is what "progress is durable per file" (§5.2, property 4)
+    # means, and what the sync's fast path reads after a SIGKILL.
+    pending: list[tuple[str, dict, int]] = []
+    buffered = flushed = 0
 
     for scanned_file in scanned.files:
         try:
@@ -274,12 +281,15 @@ async def _run(root: Path, settings: Settings, store: CouchbaseStore,
             progress.files_done += 1
             continue
 
-        # Keyed `f::<ph16>`, never by the raw path: the manifest is looked up by key on the
-        # sync path (P3), and a document under any other key is invisible to it.
-        manifests[k.file_key(scanned_file.relative_path)] = _manifest(
-            scanned_file.relative_path, raw, scanned_file, chunks, result.fingerprint)
         for chunk in chunks:
             buffer.append((chunk, embedded_text(chunk, header=settings.chunk_header)))
+        buffered += len(chunks)
+        # Keyed `f::<ph16>`, never by the raw path: the manifest is looked up by key on the
+        # sync path (P3), and a document under any other key is invisible to it.
+        pending.append((k.file_key(scanned_file.relative_path),
+                        _manifest(scanned_file.relative_path, raw, scanned_file, chunks,
+                                  result.fingerprint),
+                        buffered))
         result.chunks += len(chunks)
         progress.files_done += 1
         progress.chunks_seen = result.chunks
@@ -288,6 +298,8 @@ async def _run(root: Path, settings: Settings, store: CouchbaseStore,
             await _flush(buffer[:FLUSH_CHUNKS], store, embedder, stats, collection,
                          result, probe_existing=probe_existing)
             del buffer[:FLUSH_CHUNKS]
+            flushed += FLUSH_CHUNKS
+            await _record_progress(store, collection, pending, flushed)
             progress.chunks_written = result.stored + result.already_present
             progress.embedded, progress.reused = result.embedded, result.reused
             report()
@@ -299,9 +311,8 @@ async def _run(root: Path, settings: Settings, store: CouchbaseStore,
     if buffer:
         await _flush(buffer, store, embedder, stats, collection, result,
                      probe_existing=probe_existing)
-
-    if manifests:
-        await store.insert_many(collection, manifests)
+        flushed = buffered
+    await _record_progress(store, collection, pending, flushed)
 
     # Not "done": the DDL still has to run, and a caller told the pass had finished would
     # show a completed index while the collection was still unsearchable.
@@ -309,6 +320,26 @@ async def _run(root: Path, settings: Settings, store: CouchbaseStore,
     progress.embedded, progress.reused = result.embedded, result.reused
     report(force_report=True)
     return progress
+
+
+async def _record_progress(store: CouchbaseStore, collection: str,
+                           pending: list[tuple[str, dict, int]], flushed: int) -> None:
+    """Write the manifests of every file whose chunks are now durable.
+
+    `upsert`, not `insert`: on a re-index the manifest already exists with the previous
+    run's file hash, and skipping the write would leave it claiming content this pass has
+    just replaced, which the sync's fast path would then believe. A concurrent reconcile
+    only loses its CAS and retries; nothing it guards is deleted from here.
+    """
+    ready: dict[str, dict] = {}
+    for key, document, watermark in pending:
+        if watermark > flushed:
+            break  # ordered by watermark, so everything after this is still in flight
+        ready[key] = document
+    if not ready:
+        return
+    del pending[:len(ready)]
+    (await store.upsert_many(collection, ready)).raise_for_failures()
 
 
 def _manifest(relative_path: str, raw: bytes, scanned_file, chunks: Sequence[PackedChunk],

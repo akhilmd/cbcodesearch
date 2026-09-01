@@ -588,6 +588,30 @@ class CouchbaseStore:
                 result.stored.append(key)
         return result
 
+    async def upsert_many(self, collection_name: str, documents: Mapping[str, dict],
+                          concurrency: int = KV_CONCURRENCY) -> BatchResult:
+        """Write regardless of what is there. **Only for accelerator state** (§4.6).
+
+        Chunks are never written this way: their keys are content-addressed, so an
+        `upsert` would overwrite a document that already holds the right bytes and lose
+        `insert`'s free idempotence. The Merkle side-documents are the opposite case: the
+        key names a directory, the value is whatever it now contains, and the last writer
+        is by definition the most recent scan.
+        """
+        keys = list(documents)
+
+        async def upsert(collection, key: str):
+            return await collection.upsert(key, documents[key])
+
+        result = BatchResult()
+        for key, outcome in (await self._run_batch(
+                collection_name, keys, upsert, concurrency)).items():
+            if isinstance(outcome, Exception):
+                result.failed[key] = outcome
+            else:
+                result.stored.append(key)
+        return result
+
     async def get_many(self, collection_name: str, keys: Iterable[str],
                        concurrency: int = KV_CONCURRENCY) -> dict[str, dict]:
         """Fetch documents by key, silently omitting the ones that are gone.
@@ -654,6 +678,22 @@ class CouchbaseStore:
         The CAS is the point (§5.2): a reconcile must still hold it when it claims the file,
         and losing it is how a stale worker is stopped from deleting a newer worker's chunks.
         """
+        return await self.read_document(collection_name, key)
+
+    async def write_manifest(self, collection_name: str, key: str, document: dict,
+                             cas: int) -> bool:
+        """Claim a file: `insert` when `cas` is 0, `replace`-with-CAS otherwise.
+
+        Returns False when another writer took the claim (it wrote the manifest between our
+        read and this write), which the caller must treat as "do not delete anything"
+        (§5.2, property 2). Never raises for a lost race: losing is expected on a shared
+        codebase, not an error.
+        """
+        return await self.write_document(collection_name, key, document, cas)
+
+    async def read_document(self, collection_name: str,
+                            key: str) -> tuple[dict | None, int]:
+        """`(document, cas)` for any single document, or `(None, 0)` when absent."""
         from couchbase.exceptions import DocumentNotFoundException
 
         collection = await self.collection(collection_name)
@@ -665,14 +705,11 @@ class CouchbaseStore:
             raise await self.translate_timeout(collection_name, exc) from exc
         return result.content_as[dict], result.cas
 
-    async def write_manifest(self, collection_name: str, key: str, document: dict,
+    async def write_document(self, collection_name: str, key: str, document: dict,
                              cas: int) -> bool:
-        """Claim a file: `insert` when `cas` is 0, `replace`-with-CAS otherwise.
+        """Compare-and-set: `insert` when `cas` is 0, `replace`-with-CAS otherwise.
 
-        Returns False when another writer took the claim (it wrote the manifest between our
-        read and this write), which the caller must treat as "do not delete anything"
-        (§5.2, property 2). Never raises for a lost race: losing is expected on a shared
-        codebase, not an error.
+        Returns False when a concurrent write won the race, never raises for it.
         """
         from couchbase.exceptions import (
             CasMismatchException,
@@ -688,6 +725,30 @@ class CouchbaseStore:
             else:
                 result = await collection.replace(key, document, ReplaceOptions(cas=cas))
         except (CasMismatchException, DocumentExistsException, DocumentNotFoundException):
+            return False
+        except Exception as exc:
+            raise await self.translate_timeout(collection_name, exc) from exc
+        self._record_mutations(collection_name, [result])
+        return True
+
+    async def patch_document(self, collection_name: str, key: str,
+                             fields: Mapping[str, Any]) -> bool:
+        """Upsert a few top-level fields, leaving the rest of the document untouched.
+
+        Exists for one case (§4.6, R7): the sync snapshot carries a Merkle tree that can
+        reach megabytes, and an idle sync changes nothing in it but the counters.
+        Rewriting the whole document every five minutes to bump an integer is the write
+        this avoids. False means the document no longer exists, which for an accelerator
+        is not an error.
+        """
+        import couchbase.subdocument as SD
+        from couchbase.exceptions import DocumentNotFoundException
+
+        collection = await self.collection(collection_name)
+        try:
+            result = await collection.mutate_in(
+                key, [SD.upsert(name, value) for name, value in fields.items()])
+        except DocumentNotFoundException:
             return False
         except Exception as exc:
             raise await self.translate_timeout(collection_name, exc) from exc

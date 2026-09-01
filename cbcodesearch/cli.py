@@ -30,78 +30,114 @@ def _duration(seconds: float) -> str:
 
 def index_main(codebases: list[str], settings, *, rebuild: bool = False,
                rehash: bool = False) -> int:
-    """`cbcodesearch index <codebase>...`. Build an index for each codebase, in order.
+    """`cbcodesearch index <codebase>...`. Build each missing index, sync each existing one.
 
-    Progress on one rewritten stderr line, the summary on stdout. A build takes minutes to
-    hours (measured ~7 min for plasma, ~2 h for a monorepo subset), so silence is not an
-    option: a user watching nothing happen cannot tell a working build from a wedged one,
-    the exact complaint §7.2 records.
+    Progress on one rewritten stderr line, the summary on stdout. A first build takes
+    minutes to hours (measured ~7 min for plasma, ~2 h for a monorepo subset), so silence
+    is not an option: a user cannot tell a working build from a wedged one (§7.2).
 
-    In order rather than at once: embedding dominates the cost, so two roots against one
-    Ollama would only queue behind each other while doubling the memory the model needs
-    (§6).
-
-    `rehash` has nothing to re-hash until the sync lands (step 6.x).
+    Codebases run in order: embedding dominates the cost, and two roots at once against
+    one Ollama would only queue behind each other while doubling the memory the model
+    needs (§6). The store and the embedder are shared across them, so four checkouts cost
+    one connection and one model probe rather than four.
     """
     import asyncio
 
-    from .embed.ollama import EmbeddingError
+    from .embed.ollama import EmbeddingError, OllamaEmbedder
     from .pipeline.indexer import IndexProgress, build_index
-    from .store.couchbase import StoreError
+    from .pipeline.sync import sync_codebase
+    from .store.couchbase import CouchbaseStore, NotIndexed, StoreError
 
     interactive = sys.stderr.isatty()
 
     def show(progress: IndexProgress) -> None:
         if not interactive:
             return
+        line = f"  {progress.stage}"
+        if progress.files_total:
+            line += (f" {progress.files_done}/{progress.files_total} files, "
+                     f"{progress.chunks_seen} chunks, {progress.embedded} embedded")
+            if progress.rate:
+                line += f" ({progress.rate:.0f}/s)"
         eta = progress.eta_seconds
-        line = (f"  {progress.files_done}/{progress.files_total} files, "
-                f"{progress.chunks_seen} chunks, {progress.embedded} embedded"
-                f" ({progress.rate:.0f}/s)")
         if eta is not None:
             line += f", ~{_duration(eta)} left"
         print(f"\r\033[K{line}", end="", file=sys.stderr, flush=True)
 
-    def fail(message: str) -> int:
-        if interactive:
-            print("\r\033[K", end="", file=sys.stderr)
-        print(f"cbcodesearch index: {message}", file=sys.stderr)
-        return 1
-
     if not codebases:
         codebases = [str(root) for root in settings.roots]
         if not codebases:
-            return fail("pass a codebase, or set CBCODESEARCH_ROOTS")
+            return _index_failed(interactive, "pass a codebase, or set CBCODESEARCH_ROOTS")
 
-    for path in codebases:
+    async def run():
+        store, embedder = CouchbaseStore(settings), OllamaEmbedder(settings)
+
+        # `open` is inside the try: a failed connect must still close the store, or the
+        # SDK's callbacks fire after the loop has exited and print a traceback over the
+        # one-line error.
         try:
-            result = asyncio.run(build_index(path, settings, rebuild=rebuild,
-                                             on_progress=show))
-        except (EmbeddingError, StoreError) as exc:
-            # These carry their own remedy text by construction.
-            return fail(str(exc))
-        except FileNotFoundError:
-            return fail(f"no such directory: {path}")
-        except Exception as exc:  # noqa: BLE001
-            # Everything else is the stack being unreachable or misconfigured, and the
-            # SDK's own errors are unreadable (a bare `TimeoutError` with an empty message
-            # is the normal answer to a wrong address). `doctor` says which part is broken,
-            # so point at it rather than printing a traceback into a half-drawn line.
-            detail = str(exc) or type(exc).__name__
-            return fail(f"could not index {path} ({detail}). Run `cbcodesearch doctor` to check "
-                        "Couchbase, Ollama and the configuration")
+            await store.open()
+            synced, built = [], []
+            for path in codebases:
+                if not rebuild:
+                    try:
+                        synced.append((path, await sync_codebase(
+                            path, settings, rehash=rehash, store=store,
+                            embedder=embedder, on_progress=show)))
+                        continue
+                    except NotIndexed:
+                        # Never indexed, so this is its first build, not an error.
+                        pass
+                await embedder.open()
+                built.append(await build_index(path, settings, rebuild=rebuild,
+                                               store=store, embedder=embedder,
+                                               on_progress=show))
+            return synced, built
+        finally:
+            await embedder.close()
+            await store.close()
 
-        if interactive:
-            print("\r\033[K", end="", file=sys.stderr)
+    try:
+        synced, built = asyncio.run(run())
+    except (EmbeddingError, StoreError) as exc:
+        # These carry their own remedy text by construction.
+        return _index_failed(interactive, str(exc))
+    except FileNotFoundError as exc:
+        return _index_failed(interactive, f"no such directory: {exc}")
+    except Exception as exc:  # noqa: BLE001
+        # The SDK's answer to a wrong address is a bare `TimeoutError` with an empty
+        # message; `doctor` says which part is broken, so point at it.
+        detail = str(exc) or type(exc).__name__
+        return _index_failed(interactive, f"could not index ({detail}). Run `cbcodesearch doctor` "
+                             "to check Couchbase, Ollama and the configuration")
+
+    if interactive:
+        print("\r\033[K", end="", file=sys.stderr)
+    for path, result in synced:
+        print(f"{path}: {result.summary()}")
+        _print_failures(result.failures)
+    for result in built:
         print(f"indexed {result.codebase_path}")
         print(f"  {result.summary()}")
         print(f"  collection {result.collection}, {result.dimension} dimensions, "
               f"{result.fingerprint}")
-        if result.failures:
-            print(f"  {len(result.failures)} files could not be read:")
-            for relative_path, reason in result.failures[:5]:
-                print(f"    {relative_path}: {reason}")
+        _print_failures(result.failures)
     return 0
+
+
+def _print_failures(failures) -> None:
+    if not failures:
+        return
+    print(f"  {len(failures)} files could not be read:")
+    for relative_path, reason in failures[:5]:
+        print(f"    {relative_path}: {reason}")
+
+
+def _index_failed(interactive: bool, message: str) -> int:
+    if interactive:
+        print("\r\033[K", end="", file=sys.stderr)
+    print(f"cbcodesearch index: {message}", file=sys.stderr)
+    return 1
 
 
 def search_main(query: str, codebase: str, settings, *, limit: int = 10,
@@ -182,9 +218,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_index = sub.add_parser("index", help="index codebases, or sync ones already indexed")
     p_index.add_argument("codebases", nargs="*", metavar="codebase",
-                         help="a directory to index; none means every CBCODESEARCH_ROOTS entry")
+                         help="a directory to index or sync; none means every "
+                              "CBCODESEARCH_ROOTS entry")
     p_index.add_argument("--rebuild", action="store_true", help="drop and rebuild")
-    p_index.add_argument("--rehash", action="store_true")
+    p_index.add_argument("--rehash", action="store_true",
+                         help="re-hash every file instead of trusting size and mtime")
 
     p_search = sub.add_parser("search", help="search an indexed codebase")
     p_search.add_argument("query")
