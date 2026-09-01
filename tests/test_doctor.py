@@ -1,11 +1,12 @@
 """`cbcodesearch doctor` (spec §7.2).
 
 doctor's contract is that a broken stack yields **one actionable line, never a
-traceback**, so most tests here cover failure paths. They drive real code through
-`httpx.MockTransport` rather than patching our own functions: what is tested is how we
-react to a server's actual response.
+traceback**, so most tests here cover failure paths.
 
-One test runs against the live cluster and skips when it is not up.
+Couchbase is faked at the query level (`FakeProbe`) because that is the surface doctor
+uses: everything it asks the cluster is a SQL++ statement over the ordinary connection.
+Ollama is faked with `httpx.MockTransport`. One test runs against the live cluster and
+skips when it is not up.
 """
 
 from __future__ import annotations
@@ -18,8 +19,9 @@ import pytest
 
 from cbcodesearch.config import Settings
 from cbcodesearch.doctor import (
+    ClusterProbe,
+    QueryOutcome,
     Report,
-    env_file_keys,
     parse_version,
     registration_line,
     render,
@@ -27,15 +29,14 @@ from cbcodesearch.doctor import (
     server_command,
 )
 
-VERSION_8 = {"implementationVersion": "8.5.0-0000-enterprise"}
-POOLS_DEFAULT = {"nodes": [{"services": ["kv", "n1ql", "index"]}]}
-NODE_SERVICES = {"nodesExt": [{"hostname": "localhost", "services": {"n1ql": 9499}}]}
-BUCKET_OK = {"quota": {"rawRAM": 1024 * 1024 * 1024}}
+NODES = [{"name": "127.0.0.1:9000", "services": ["index", "kv", "n1ql"],
+          "ports": {"kv": 12000, "n1ql": 9499, "indexHttp": 9102}}]
 TAGS_OK = {"models": [{"name": "embeddinggemma:latest", "capabilities": ["embedding"],
                        "details": {"embedding_length": 768, "context_length": 2048}}]}
 
-FIELD_SPEC_ERR = {"errors": [{"code": 10511, "msg": "invalid field specification"}]}
-FUSION_OK = {"status": "success", "results": [{"id": "a"}]}
+FIELD_SPEC = QueryOutcome(code=10511, message="has invalid field specification")
+FUSION_OK = QueryOutcome(rows=[{"id": "a"}])
+UNKNOWN_FN = QueryOutcome(code=3000, message="Invalid function")
 
 
 def settings(**kw) -> Settings:
@@ -45,39 +46,55 @@ def settings(**kw) -> Settings:
     return Settings(**kw)
 
 
-def fake_stack(**overrides):
-    """A healthy stack, with individual responses overridable by URL suffix."""
-    routes = {
-        "/pools": httpx.Response(200, json=VERSION_8),
-        "/pools/default": httpx.Response(200, json=POOLS_DEFAULT),
-        "/pools/default/nodeServices": httpx.Response(200, json=NODE_SERVICES),
-        "/pools/default/buckets/cbcodesearch": httpx.Response(200, json=BUCKET_OK),
-        "/query/service": httpx.Response(200, json=FIELD_SPEC_ERR),
-        "/api/tags": httpx.Response(200, json=TAGS_OK),
-    }
-    routes.update(overrides)
-    fusion_calls = {"n": 0}
+class FakeProbe(ClusterProbe):
+    """Answers the four statements doctor asks, with per-statement overrides."""
 
+    def __init__(self, *, version="8.5.0-0000-enterprise", nodes=None, buckets=("cbcodesearch",),
+                 vector=FIELD_SPEC, fusion=FUSION_OK,
+                 open_error: Exception | None = None):
+        self.version, self.nodes = version, NODES if nodes is None else nodes
+        self.buckets, self.vector, self.fusion = buckets, vector, fusion
+        self.open_error = open_error
+        self.statements: list[str] = []
+        self.closed = False
+
+    async def open(self):
+        if self.open_error:
+            raise self.open_error
+
+    async def query(self, statement: str) -> QueryOutcome:
+        self.statements.append(statement)
+        if "ds_version" in statement:
+            return (self.version if isinstance(self.version, QueryOutcome)
+                    else QueryOutcome(rows=[self.version]))
+        if "system:nodes" in statement:
+            return (self.nodes if isinstance(self.nodes, QueryOutcome)
+                    else QueryOutcome(rows=self.nodes))
+        if "system:buckets" in statement:
+            return (self.buckets if isinstance(self.buckets, QueryOutcome)
+                    else QueryOutcome(rows=list(self.buckets)))
+        if "RECIPROCAL_FUSION" in statement:
+            return self.fusion
+        return self.vector
+
+    async def close(self):
+        self.closed = True
+
+
+def ollama(payload=None, status=200, exc: Exception | None = None):
     def handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if path == "/query/service":
-            # the two vector-function probes come first, then the fusion probe
-            body = request.content.decode()
-            if "RECIPROCAL_FUSION" in body:
-                fusion_calls["n"] += 1
-                return overrides.get("__fusion__", httpx.Response(200, json=FUSION_OK))
-        for suffix, response in sorted(routes.items(), key=lambda kv: -len(kv[0])):
-            if path == suffix:
-                return response
-        return httpx.Response(404, json={})
+        if exc:
+            raise exc
+        return httpx.Response(status, json=payload if payload is not None else TAGS_OK)
 
     return httpx.MockTransport(handler)
 
 
-async def check_map(transport, **setting_overrides):
+async def check_map(probe=None, transport=None, **setting_overrides):
     s = settings(**setting_overrides)
-    async with httpx.AsyncClient(transport=transport) as client:
-        report = await run_checks(s, client)
+    probe = probe or FakeProbe()
+    async with httpx.AsyncClient(transport=transport or ollama()) as client:
+        report = await run_checks(s, client=client, probe=probe)
     return report, {c.name: c for c in report.checks}
 
 
@@ -85,67 +102,69 @@ async def check_map(transport, **setting_overrides):
 
 
 async def test_healthy_stack_passes_every_check():
-    report, checks = await check_map(fake_stack())
+    report, checks = await check_map()
     assert report.failed == []
     assert checks["Couchbase version"].status == "ok"
+    assert checks["Couchbase services"].detail.startswith("index, kv, n1ql")
     assert checks["vector search available"].detail == (
         "approx_vector_distance, sparse_vector_distance, reciprocal_fusion")
+    assert checks["bucket 'cbcodesearch'"].status == "ok"
     assert checks["model 'embeddinggemma'"].detail == "768 dims, 2048 token context"
-    assert checks["chunk fits the context window"].status == "ok"
     assert [c.name for c in report.checks if c.status == "skip"] == [
         "credential roles", "embedding dimension probe"]  # named, not silently omitted
 
 
-# -- failure paths: each must be one actionable line -----------------------------------
+async def test_management_url_is_discovered_not_configured():
+    """The whole reason COUCHBASE_MANAGEMENT_URL stopped being required: `system:nodes`
+    reports the node's management address as its `name`."""
+    report, _ = await check_map()
+    assert report.management_url == "http://127.0.0.1:9000"
 
 
-class Boom(httpx.MockTransport):
-    def __init__(self, exc: Exception, only: str = ""):
-        self.exc, self.only = exc, only
-        super().__init__(self._handle)
-
-    def _handle(self, request: httpx.Request) -> httpx.Response:
-        if not self.only or self.only in str(request.url):
-            raise self.exc
-        return httpx.Response(404, json={})
+async def test_explicit_management_url_still_wins():
+    """Kept as an override for networks where the advertised address is unreachable."""
+    report, _ = await check_map(management_url="http://gateway:8091")
+    assert report.management_url == "http://gateway:8091"
 
 
-@pytest.mark.parametrize(
-    "exc, expected",
-    [
-        (httpx.ConnectError("refused"), "nothing is listening"),
-        (httpx.ConnectTimeout("slow"), "did not answer"),
-        (httpx.RemoteProtocolError("garbage"), "did not speak HTTP"),
-    ],
-)
-async def test_unreachable_couchbase_is_one_actionable_line(exc, expected):
-    report, checks = await check_map(Boom(exc))
-    check = checks["Couchbase reachable"]
-    assert check.status == "fail"
-    assert expected in check.remedy
-    # every branch, including the unanticipated one, names what to do next
-    assert "COUCHBASE_MANAGEMENT_URL" in check.remedy or "healthy" in check.remedy
+async def test_everything_is_asked_over_the_ordinary_connection():
+    """No second endpoint and no REST client: SQL++ over the same connection."""
+    probe = FakeProbe()
+    await check_map(probe=probe)
+    assert any("ds_version" in s for s in probe.statements)
+    assert any("system:nodes" in s for s in probe.statements)
+    assert any("system:buckets" in s for s in probe.statements)
+
+
+# -- failure paths ---------------------------------------------------------------------
+
+
+class AuthenticationException(Exception):
+    """Named to match what the SDK raises; doctor classifies on the type name."""
+
+
+@pytest.mark.parametrize("exc, name, expected", [
+    (AuthenticationException("nope"), "Couchbase credentials", "COUCHBASE_USERNAME"),
+    (TimeoutError(), "Couchbase reachable", ":12000, not the default :11210"),
+    (OSError("boom"), "Couchbase reachable", "could not connect"),
+])
+async def test_connection_failures_are_one_actionable_line(exc, name, expected):
+    report, checks = await check_map(FakeProbe(open_error=exc))
+    assert checks[name].status == "fail"
+    assert expected in checks[name].remedy
+    assert "--env-file" in checks[name].remedy  # says where settings come from
     assert "Traceback" not in render(report)
 
 
-async def test_bad_credentials_are_reported_as_credentials():
-    report, _ = await check_map(fake_stack(**{"/pools": httpx.Response(401)}))
-    assert "credentials" in " ".join(c.name for c in report.failed).lower()
-    assert "COUCHBASE_PASSWORD" in report.failed[0].remedy
-
-
 async def test_old_couchbase_stops_the_run_early():
-    old = fake_stack(**{"/pools": httpx.Response(200, json={"implementationVersion": "7.6.2-ee"})})
-    _, checks = await check_map(old)
+    _, checks = await check_map(FakeProbe(version="7.6.2-3505-enterprise"))
     assert checks["Couchbase version"].status == "fail"
     assert "8.0+" in checks["Couchbase version"].remedy
-    # no point probing vector support on a cluster that cannot have it
-    assert "vector search available" not in checks
+    assert "vector search available" not in checks  # no point probing
 
 
 async def test_missing_service_is_named():
-    kv_only = fake_stack(**{"/pools/default": httpx.Response(
-        200, json={"nodes": [{"services": ["kv"]}]})})
+    kv_only = FakeProbe(nodes=[{"name": "h:8091", "services": ["kv"], "ports": {}}])
     _, checks = await check_map(kv_only)
     assert checks["Couchbase services"].status == "fail"
     assert "n1ql" in checks["Couchbase services"].remedy
@@ -153,35 +172,37 @@ async def test_missing_service_is_named():
 
 
 async def test_vector_functions_absent_on_this_build():
-    """Error 3000 means the function does not exist; 10511 means it does but rejected our
+    """3000 means the function does not exist; 10511 means it does but rejected our
     literal. Confusing the two would report a healthy cluster as broken, or worse."""
-    no_vectors = fake_stack(**{"/query/service": httpx.Response(
-        200, json={"errors": [{"code": 3000, "msg": "Invalid function"}]})})
-    _, checks = await check_map(no_vectors)
+    _, checks = await check_map(FakeProbe(vector=UNKNOWN_FN))
     assert checks["vector search available"].status == "fail"
     assert "8.0+" in checks["vector search available"].remedy
 
 
 async def test_fusion_missing_points_at_the_client_side_fallback():
-    no_fusion = fake_stack(__fusion__=httpx.Response(
-        200, json={"errors": [{"code": 3000, "msg": "Invalid function"}]}))
-    _, checks = await check_map(no_fusion)
+    _, checks = await check_map(FakeProbe(fusion=UNKNOWN_FN))
     assert checks["vector search available"].status == "fail"
     assert "CBCODESEARCH_FUSION=client" in checks["vector search available"].remedy
 
 
 async def test_missing_bucket_says_so_without_creating_it():
-    _, checks = await check_map(fake_stack(**{
-        "/pools/default/buckets/cbcodesearch": httpx.Response(404, json={})}))
+    _, checks = await check_map(FakeProbe(buckets=("travel-sample",)))
     check = checks["bucket 'cbcodesearch'"]
     assert check.status == "fail"
-    assert "does not exist" in check.detail
+    assert "does not exist" in check.detail and "travel-sample" in check.detail
     assert "COUCHBASE_BUCKET" in check.remedy
+
+
+async def test_unreachable_ollama_is_one_actionable_line():
+    _, checks = await check_map(transport=ollama(exc=httpx.ConnectError("refused")))
+    check = checks["Ollama reachable"]
+    assert check.status == "fail"
+    assert "ollama serve" in check.remedy and "--env-file" in check.remedy
 
 
 async def test_missing_model_lists_what_is_available():
     tags = {"models": [{"name": "llama3:latest"}, {"name": "nomic-embed-text:latest"}]}
-    _, checks = await check_map(fake_stack(**{"/api/tags": httpx.Response(200, json=tags)}))
+    _, checks = await check_map(transport=ollama(tags))
     check = checks["model 'embeddinggemma'"]
     assert check.status == "fail"
     assert "ollama pull embeddinggemma" in check.remedy
@@ -190,126 +211,74 @@ async def test_missing_model_lists_what_is_available():
 
 async def test_model_matches_with_or_without_the_latest_tag():
     """`ollama pull x` stores `x:latest`, and users configure it both ways."""
-    _, checks = await check_map(fake_stack(), ollama_model="embeddinggemma")
+    _, checks = await check_map(ollama_model="embeddinggemma")
     assert checks["model 'embeddinggemma'"].status == "ok"
 
 
 async def test_oversized_chunks_warn_about_silent_truncation():
-    _, checks = await check_map(fake_stack(), chunk_size=40000, chunk_overlap=300)
+    _, checks = await check_map(chunk_size=40000, chunk_overlap=300)
     check = checks["chunk fits the context window"]
     assert check.status == "warn"
-    assert "truncates silently" in check.remedy
-    assert "CBCODESEARCH_CHUNK_SIZE" in check.remedy
+    assert "truncates silently" in check.remedy and "CBCODESEARCH_CHUNK_SIZE" in check.remedy
 
 
 # -- the registration line -------------------------------------------------------------
 
 
-def test_registration_line_carries_configured_values_but_never_the_password():
-    line = registration_line(settings(
-        connection_string="couchbase://prod:12000",
-        username="svc", password="hunter2",
-        management_url="http://prod:8091", ollama_model="nomic-embed-text"),
-        from_env_file=set())  # hermetic: never read the developer's ~/.cbcodesearch/.env
-    assert line.startswith("claude mcp add cbcodesearch ")
-    assert " -- " in line
-    assert "COUCHBASE_CONNECTION_STRING=couchbase://prod:12000" in line
-    assert "COUCHBASE_USERNAME=svc" in line
-    assert "OLLAMA_MODEL=nomic-embed-text" in line
-    assert "hunter2" not in line, "the password must never be echoed into a pasteable line"
-    assert "COUCHBASE_PASSWORD=<your password>" in line
+def test_registration_line_names_the_env_file_rather_than_copying_it(tmp_path):
+    """Naming the file beats copying its contents onto a command line that ends up in
+    shell history, a README or a ticket."""
+    env_file = tmp_path / ".env.local"
+    env_file.write_text("COUCHBASE_PASSWORD=hunter2\n")
+    line = registration_line(env_file)
+    assert line.startswith("claude mcp add cbcodesearch -- ")
+    assert line.endswith(f"--env-file {env_file.resolve()} serve")
+    assert "hunter2" not in line
+    assert "--env " not in line  # no settings copied onto the command line at all
 
 
-def test_registration_line_omits_defaults():
-    """A line full of values that are already the defaults is noise to read and to keep
-    in sync."""
-    line = registration_line(settings(username="", password=""), from_env_file=set())
-    command = " ".join(server_command())
-    assert line == f"claude mcp add cbcodesearch -- {command} serve"
+def test_registration_line_without_an_env_file():
+    line = registration_line(None)
+    assert line == f"claude mcp add cbcodesearch -- {' '.join(server_command())} serve"
 
 
-def test_registration_line_is_built_from_field_defaults_not_the_environment(monkeypatch):
-    """Regression: comparing against `Settings()` compares against the *live* env, so
-    every configured value looks like a default and drops out of the line."""
-    monkeypatch.setenv("COUCHBASE_BUCKET", "prod-bucket")
-    line = registration_line(Settings(_env_file=None, password=""), from_env_file=set())
-    assert "COUCHBASE_BUCKET=prod-bucket" in line
+def test_registration_line_never_contains_a_password():
+    for env_file in (None, "/tmp/x.env"):
+        assert "password" not in registration_line(env_file).lower()
 
 
 def test_server_command_is_launchable_from_anywhere():
     """The MCP client starts the server from its own cwd with its own PATH. A bare
     `cbcodesearch` there fails as `command not found` inside an editor, with nothing to read."""
     tokens = server_command()
-    binary = tokens[0]
-    assert binary == "cbcodesearch" or Path(binary).is_absolute(), tokens
-    if binary != "cbcodesearch":
-        assert Path(binary).exists()
-    # the whole command must not be quoted as a single token (that would name a file
-    # that does not exist); each token is quoted on its own
-    line = registration_line(settings(username="", password=""), from_env_file=set())
-    assert "'" not in line.split(" -- ", 1)[1] or " " not in tokens[0]
-
-
-def test_settings_already_in_the_env_file_are_not_repeated_on_the_command_line():
-    """The server inherits HOME and reads the same ~/.cbcodesearch/.env, so repeating those
-    values would put one setting in two places, which is how they drift apart."""
-    configured = settings(management_url="http://localhost:9000", username="Administrator",
-                          password="asdasd")
-    supplied = {"COUCHBASE_MANAGEMENT_URL", "COUCHBASE_USERNAME", "COUCHBASE_PASSWORD"}
-
-    without = registration_line(configured, from_env_file=set())
-    assert "COUCHBASE_MANAGEMENT_URL" in without and "<your password>" in without
-
-    with_file = registration_line(configured, from_env_file=supplied)
-    assert "--env" not in with_file
-    assert "<your password>" not in with_file
-
-
-def test_env_file_keys_parses_comments_and_blanks(tmp_path):
-    env_file = tmp_path / ".env"
-    env_file.write_text(
-        "# a comment\n"
-        "\n"
-        "COUCHBASE_BUCKET=cbcodesearch\n"
-        "  couchbase_username = Administrator \n"
-        "MALFORMED\n"
-    )
-    assert env_file_keys(env_file) == {"COUCHBASE_BUCKET", "COUCHBASE_USERNAME"}
-
-
-def test_env_file_keys_survives_a_missing_file(tmp_path):
-    assert env_file_keys(tmp_path / "nope.env") == set()
-
-
-async def test_configuration_remedies_say_where_configuration_lives():
-    """Observed at the 1.5 gate: `doctor` was red in the shell while the MCP server was
-    healthy, because `claude mcp add --env` gave the server settings the shell lacked.
-    A remedy that blames configuration has to say where configuration comes from."""
-    _, checks = await check_map(Boom(httpx.ConnectError("refused")))
-    assert ".cbcodesearch/.env" in checks["Couchbase reachable"].remedy
-
-
-def test_shell_metacharacters_are_quoted():
-    line = registration_line(settings(bucket="my bucket; rm -rf /", password=""),
-                             from_env_file=set())
-    assert "'my bucket; rm -rf /'" in line
+    assert tokens[0] == "cbcodesearch" or Path(tokens[0]).is_absolute(), tokens
+    if tokens[0] != "cbcodesearch":
+        assert Path(tokens[0]).exists()
 
 
 # -- rendering -------------------------------------------------------------------------
 
 
-def test_render_is_plain_text_and_lists_remedies():
+def test_render_lists_remedies_and_withholds_the_registration_line_while_broken():
     from cbcodesearch.doctor import Check
 
-    report = Report(checks=[
-        Check("a", "ok", "fine"),
-        Check("b", "fail", "broken", "do the thing"),
-    ], register_line="claude mcp add cbcodesearch -- cbcodesearch serve")
+    report = Report(checks=[Check("a", "ok", "fine"),
+                            Check("b", "fail", "broken", "do the thing")],
+                    register_line="claude mcp add cbcodesearch -- cbcodesearch serve")
     out = render(report)
-    assert "✓ a" in out and "✗ b" in out
-    assert "→ do the thing" in out
+    assert "✓ a" in out and "✗ b" in out and "→ do the thing" in out
     assert "1 check(s) failed" in out
-    assert "claude mcp add" not in out  # not offered while something is broken
+    assert "claude mcp add" not in out
+
+
+def test_render_shows_what_it_actually_checked_against():
+    """'Which model? which cluster? which bucket?' has to be answerable from the output,
+    not inferred from what is absent."""
+    report = Report(checks=[], register_line="x", management_url="http://127.0.0.1:9000")
+    out = render(report, settings(ollama_model="embeddinggemma", bucket="cbcodesearch"))
+    assert "embeddinggemma @ http://127.0.0.1:11434" in out
+    assert "cbcodesearch._default" in out
+    assert "http://127.0.0.1:9000" in out
 
 
 @pytest.mark.parametrize("raw, expected", [
@@ -323,27 +292,80 @@ def test_parse_version(raw, expected):
     assert parse_version(raw) == expected
 
 
+# -- configuration comes only from where it was named ----------------------------------
+
+
+def test_no_implicit_config_path(monkeypatch):
+    """Regression: settings must never be picked up from a file nobody named."""
+    from cbcodesearch.config import load_settings, resolve_env_file
+
+    monkeypatch.delenv("CBCODESEARCH_ENV_FILE", raising=False)
+    assert resolve_env_file() is None
+    monkeypatch.setenv("CBCODESEARCH_ENV_FILE", "/nonexistent/cbcodesearch.env")
+    assert resolve_env_file() == Path("/nonexistent/cbcodesearch.env")
+    with pytest.raises(FileNotFoundError):
+        load_settings()  # named but absent: never silently fall back to defaults
+
+
+def test_env_file_is_read_when_named(tmp_path, monkeypatch):
+    from cbcodesearch.config import load_settings
+
+    env_file = tmp_path / ".env.local"
+    env_file.write_text("COUCHBASE_BUCKET=from-file\nCOUCHBASE_USERNAME=svc\n")
+    monkeypatch.delenv("CBCODESEARCH_ENV_FILE", raising=False)
+    monkeypatch.delenv("COUCHBASE_BUCKET", raising=False)
+
+    assert load_settings(env_file=env_file).bucket == "from-file"
+
+    monkeypatch.setenv("CBCODESEARCH_ENV_FILE", str(env_file))
+    assert load_settings().bucket == "from-file"
+
+    monkeypatch.setenv("COUCHBASE_BUCKET", "from-env")
+    assert load_settings().bucket == "from-env"  # process env still wins
+
+
+def test_local_settings_file_is_never_committed():
+    """It holds cluster credentials; the point of keeping it in the repo was that it
+    stays uncommitted."""
+    import subprocess
+
+    repo = Path(__file__).resolve().parent.parent
+    tracked = subprocess.run(["git", "ls-files", ".env.local", ".env"], cwd=repo,
+                             capture_output=True, text=True, check=False).stdout.strip()
+    assert tracked == "", f"a credentials file is tracked by git: {tracked}"
+    ignored = subprocess.run(["git", "check-ignore", ".env.local"], cwd=repo,
+                             capture_output=True, text=True, check=False)
+    assert ignored.returncode == 0, ".env.local is not gitignored"
+
+
 # -- against the real cluster ----------------------------------------------------------
 
 
-def live_settings() -> Settings | None:
-    mgmt = os.environ.get("CBCODESEARCH_TEST_MGMT_URL", "http://localhost:9000")
-    try:
-        httpx.get(f"{mgmt}/pools", timeout=1.0)
-    except httpx.HTTPError:
-        return None
-    return settings(
-        management_url=mgmt,
-        username=os.environ.get("CBCODESEARCH_TEST_USER", "Administrator"),
-        password=os.environ.get("CBCODESEARCH_TEST_PASSWORD", "asdasd"),
-    )
-
-
 async def test_against_the_live_stack():
-    s = live_settings()
-    if s is None:
-        pytest.skip("no Couchbase on the management URL")
-    report = await run_checks(s)
+    env_file = Path(__file__).resolve().parent.parent / ".env.local"
+    if not env_file.is_file():
+        pytest.skip("no .env.local with local settings")
+
+    from cbcodesearch.config import load_settings
+
+    live = load_settings(env_file=env_file)
+    probe = ClusterProbe(live)
+    try:
+        await probe.open()
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"cluster not reachable: {type(exc).__name__}")
+
+    try:
+        report = await run_checks(live, probe=probe)
+    finally:
+        await probe.close()
+
     vector = next(c for c in report.checks if c.name == "vector search available")
     assert vector.status == "ok", vector.remedy
     assert "reciprocal_fusion" in vector.detail
+    assert report.management_url.startswith("http://"), "management URL should be discovered"
+
+
+def test_the_test_environment_does_not_leak_developer_settings():
+    for name in ("COUCHBASE_PASSWORD", "COUCHBASE_USERNAME"):
+        assert name not in os.environ, f"{name} is set; tests would not be hermetic"

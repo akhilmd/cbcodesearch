@@ -9,7 +9,10 @@ build/
 .ruff_cache/
 .mypy_cache/
 .coverage
+# Local settings, including cluster credentials. Never committed. cbcodesearch has no implicit
+# config path, so this file only takes effect when a command names it.
 .env
+.env.*
 .DS_Store
 
 # Working plans and design docs: local only, deliberately untracked

@@ -30,6 +30,13 @@ def build_parser() -> argparse.ArgumentParser:
         "backed by Couchbase and Ollama.",
     )
     parser.add_argument("--version", action="version", version=f"cbcodesearch {__version__}")
+    parser.add_argument(
+        "--env-file",
+        metavar="PATH",
+        help="read settings from this file (process environment still wins). There is no "
+             "default location: credentials live where you put them, and the command that "
+             "used them says so. CBCODESEARCH_ENV_FILE does the same for the MCP server.",
+    )
     sub = parser.add_subparsers(dest="command", metavar="command")
 
     sub.add_parser("serve", help="run the MCP server on stdio (default)")
@@ -68,27 +75,32 @@ def main(argv: list[str] | None = None) -> int:
     # Guard only the stdio transport: every other command legitimately writes to stdout.
     logging_setup.install(guard_stdout=(command == "serve"))
 
-    if command == "serve":
+    if command in ("serve", "doctor"):
         # Imported here, not at module scope: `--version` and `--help` must not pay for
-        # the MCP SDK, nor break on an import-time failure in it.
-        from .server import serve
-
-        serve()
-        return 0
-
-    if command == "doctor":
+        # the MCP SDK or the Couchbase client, nor be broken by a failure inside them.
         from .config import ValidationError_, load_settings
-        from .doctor import main as doctor_main
 
         try:
-            settings = load_settings()
-        except ValidationError_ as exc:
-            # doctor's whole contract is one actionable line, and a bad env var is
-            # exactly what it is asked about.
-            print(f"cbcodesearch doctor: configuration is invalid.\n{exc}", file=sys.stderr)
+            settings = load_settings(env_file=args.env_file)
+        except FileNotFoundError as exc:
+            print(f"cbcodesearch {command}: no such env file: {exc}", file=sys.stderr)
             return 1
+        except ValidationError_ as exc:
+            # One actionable line: a bad setting is exactly what doctor is for, and a
+            # pydantic traceback is the worst possible answer to it.
+            print(f"cbcodesearch {command}: configuration is invalid.\n{exc}", file=sys.stderr)
+            return 1
+
         logging_setup.set_level(settings.log_level)
-        return doctor_main(settings)
+        if command == "serve":
+            from .server import serve
+
+            serve(settings)
+            return 0
+
+        from .doctor import main as doctor_main
+
+        return doctor_main(settings, env_file=args.env_file)
 
     step = _NOT_YET.get(command)
     print(

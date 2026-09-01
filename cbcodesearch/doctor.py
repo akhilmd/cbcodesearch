@@ -4,10 +4,13 @@ doctor is a product feature, not a dev tool: every check here was once a debuggi
 session. Its contract: **a broken stack produces one actionable line, never a
 traceback**, because the reader has just had the server fail inside an editor.
 
-v0 covers what Phase 1 can honestly verify: Couchbase reachable, new enough, running the
-right services, able to do vector search, with the bucket present; Ollama reachable with
-the model pulled. Role checks land in Phase 2 and embedding probes in Phase 4; checks
-that do not exist yet are listed as `skip` rather than silently omitted.
+Everything about Couchbase is asked **of the cluster over the ordinary SDK connection**:
+version, services and ports, buckets, vector-function availability. There is no second
+address to configure: `system:nodes` reports every node's ports, so even the management
+endpoint (needed later for index-build progress) is derived rather than declared.
+
+v0 covers what Phase 1 can honestly verify. Role checks land in Phase 2 and embedding
+probes in Phase 4; those appear as `skip` rows rather than being silently omitted.
 """
 
 from __future__ import annotations
@@ -18,17 +21,21 @@ import shlex
 import shutil
 import sys
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import httpx
 
-from .config import DEFAULT_ENV_FILE, Settings, load_settings
+from .config import ENV_FILE_VAR, Settings, load_settings
 
 log = logging.getLogger(__name__)
 
 MIN_COUCHBASE = (8, 0)
-TIMEOUT = httpx.Timeout(5.0, connect=3.0)
+HTTP_TIMEOUT = httpx.Timeout(5.0, connect=3.0)
+#: The SDK's own connect_timeout does not bound bootstrap against a dead address, so the
+#: attempt is wrapped. Long enough for a loaded cluster, short enough to stay a CLI.
+CONNECT_TIMEOUT = 6.0
 
 Status = Literal["ok", "fail", "warn", "skip"]
 
@@ -39,6 +46,12 @@ Status = Literal["ok", "fail", "warn", "skip"]
 _VECTOR_FUNCTIONS = ("approx_vector_distance", "sparse_vector_distance")
 _FIELD_SPEC_ERROR = 10511
 _UNKNOWN_FUNCTION_ERROR = 3000
+
+_FUSION_PROBE = ('SELECT RAW f FROM RECIPROCAL_FUSION({"scorer":"rrf","limit":1}, '
+                 '[{"id":"a"}], [{"id":"b"}]) AS f')
+
+_WHERE = ("Settings come from the environment, or from a file named with --env-file / "
+          f"{ENV_FILE_VAR}")
 
 
 @dataclass
@@ -53,6 +66,8 @@ class Check:
 class Report:
     checks: list[Check] = field(default_factory=list)
     register_line: str = ""
+    #: Management endpoint discovered from the cluster, for later phases' build progress.
+    management_url: str = ""
 
     @property
     def failed(self) -> list[Check]:
@@ -60,6 +75,60 @@ class Report:
 
     def add(self, *checks: Check) -> None:
         self.checks.extend(checks)
+
+
+@dataclass
+class QueryOutcome:
+    rows: list = field(default_factory=list)
+    code: int | None = None
+    message: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.code is None
+
+
+class ClusterProbe:
+    """A minimal query surface over the real SDK, small enough to fake in tests."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._cluster = None
+
+    async def open(self) -> None:
+        from acouchbase.cluster import Cluster
+        from couchbase.auth import PasswordAuthenticator
+        from couchbase.options import ClusterOptions, ClusterTimeoutOptions
+
+        options = ClusterOptions(
+            PasswordAuthenticator(self._settings.username, self._settings.password),
+            timeout_options=ClusterTimeoutOptions(
+                connect_timeout=timedelta(seconds=3),
+                query_timeout=timedelta(seconds=10),
+            ),
+        )
+        self._cluster = await asyncio.wait_for(
+            Cluster.connect(self._settings.connection_string, options), CONNECT_TIMEOUT
+        )
+
+    async def query(self, statement: str) -> QueryOutcome:
+        try:
+            return QueryOutcome(rows=[row async for row in self._cluster.query(statement)])
+        except Exception as exc:  # noqa: BLE001 (the error IS the answer for probes)
+            context = getattr(exc, "context", None)
+            return QueryOutcome(
+                code=getattr(context, "first_error_code", None) or -1,
+                message=str(getattr(context, "first_error_message", "") or exc),
+            )
+
+    async def close(self) -> None:
+        cluster, self._cluster = self._cluster, None
+        if cluster is not None:
+            with_close = getattr(cluster, "close", None)
+            if with_close:
+                result = with_close()
+                if asyncio.iscoroutine(result):
+                    await result
 
 
 def parse_version(raw: str) -> tuple[int, int] | None:
@@ -72,58 +141,40 @@ def parse_version(raw: str) -> tuple[int, int] | None:
         return None
 
 
-def _unreachable(url: str, exc: Exception, service: str, hint: str) -> str:
-    """One actionable line for any transport failure.
-
-    Every branch must end somewhere the reader can act, including the unanticipated
-    ones: a bare exception class name is the traceback we promised not to print, just
-    shorter.
-    """
-    if isinstance(exc, httpx.TimeoutException):
-        return f"{url} accepted the connection but did not answer in {TIMEOUT.connect}s; " \
-               f"is {service} healthy?"
-    if isinstance(exc, httpx.ConnectError):
-        return f"nothing is listening on {url}. {hint}"
-    return f"{url} did not speak HTTP ({type(exc).__name__}). {hint}"
-
-
-#: Every remedy that blames configuration must say *where configuration lives*. Settings
-#: come from the process environment or `~/.cbcodesearch/.env`, and a server registered with
-#: `claude mcp add --env` has settings the shell does not, so `doctor` can be red on the
-#: command line while the MCP server is healthy. Observed at the 1.5 gate.
-_WHERE = f"Settings come from the environment or {DEFAULT_ENV_FILE}"
-_COUCHBASE_HINT = ("Start Couchbase, or set COUCHBASE_MANAGEMENT_URL; a cluster_run node "
-                   f"serves management on :9000, not :8091. {_WHERE}")
-_OLLAMA_HINT = f"Start it with `ollama serve`, or set OLLAMA_HOST. {_WHERE}"
+def _connect_remedy(settings: Settings, exc: Exception) -> tuple[str, str]:
+    """(check name, remedy) for a failed cluster connection."""
+    name = type(exc).__name__
+    if "Authentication" in name:
+        return ("Couchbase credentials",
+                (f"the cluster refused {settings.username or '<empty username>'}. Set "
+                 f"COUCHBASE_USERNAME and COUCHBASE_PASSWORD. {_WHERE}"))
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return ("Couchbase reachable",
+                (f"no answer from {settings.connection_string} within {CONNECT_TIMEOUT:.0f}s. "
+                 f"Start Couchbase, or check COUCHBASE_CONNECTION_STRING; a cluster_run node "
+                 f"listens on :12000, not the default :11210. {_WHERE}"))
+    return ("Couchbase reachable",
+            f"could not connect to {settings.connection_string} ({name}). {_WHERE}")
 
 
-async def _query(client: httpx.AsyncClient, url: str, statement: str) -> dict[str, Any]:
-    response = await client.post(url, data={"statement": statement})
-    return response.json()
-
-
-async def check_couchbase(settings: Settings, client: httpx.AsyncClient) -> list[Check]:
-    mgmt = settings.management_url
-    checks: list[Check] = []
-
+async def check_couchbase(settings: Settings, probe: ClusterProbe) -> tuple[list[Check], str]:
+    """Returns (checks, discovered management URL)."""
     try:
-        pools = await client.get(f"{mgmt}/pools")
-    except Exception as exc:  # noqa: BLE001 (every transport failure is one bad line)
-        return [Check("Couchbase reachable", "fail", mgmt,
-                      _unreachable(mgmt, exc, "the cluster", _COUCHBASE_HINT))]
+        await probe.open()
+    except Exception as exc:  # noqa: BLE001 (every failure is one bad line)
+        name, remedy = _connect_remedy(settings, exc)
+        return [Check(name, "fail", settings.connection_string, remedy)], ""
 
-    if pools.status_code == 401:
-        return [Check("Couchbase credentials", "fail", f"401 from {mgmt}",
-                      "set COUCHBASE_USERNAME and COUCHBASE_PASSWORD (in the environment "
-                      "or ~/.cbcodesearch/.env)")]
-    if pools.status_code != 200:
-        return [Check("Couchbase reachable", "fail", f"HTTP {pools.status_code} from {mgmt}",
-                      "check COUCHBASE_MANAGEMENT_URL points at a Couchbase management port")]
+    checks = [Check("Couchbase reachable", "ok", settings.connection_string)]
 
-    body = pools.json()
-    raw_version = body.get("implementationVersion", "")
-    checks.append(Check("Couchbase reachable", "ok", mgmt))
+    version_result = await probe.query("SELECT RAW ds_version()")
+    if not version_result.ok:
+        checks.append(Check("Couchbase version", "fail", version_result.message[:60],
+                            "the Query service did not answer; cbcodesearch needs Data, Query and "
+                            "Index on the cluster"))
+        return checks, ""
 
+    raw_version = str(version_result.rows[0]) if version_result.rows else ""
     version = parse_version(raw_version)
     if version is None:
         checks.append(Check("Couchbase version", "warn", f"unrecognised: {raw_version!r}",
@@ -132,94 +183,75 @@ async def check_couchbase(settings: Settings, client: httpx.AsyncClient) -> list
         checks.append(Check("Couchbase version", "fail", raw_version,
                             f"cbcodesearch needs {MIN_COUCHBASE[0]}.{MIN_COUCHBASE[1]}+ for vector "
                             "indexes; this cluster cannot serve hybrid search"))
-        return checks
+        return checks, ""
     else:
         checks.append(Check("Couchbase version", "ok", raw_version))
 
-    # services
-    try:
-        default = (await client.get(f"{mgmt}/pools/default")).json()
-        services = sorted({s for node in default.get("nodes", []) for s in node.get("services", [])})
-    except Exception as exc:  # noqa: BLE001
-        checks.append(Check("Couchbase services", "fail", type(exc).__name__,
-                            f"could not read {mgmt}/pools/default"))
-        return checks
+    services_check, management_url = await _check_services(probe, settings)
+    checks.append(services_check)
+    if services_check.status == "fail":
+        return checks, management_url
+
+    checks.append(await _check_vector_support(probe))
+    checks.append(await _check_bucket(probe, settings))
+    return checks, management_url
+
+
+async def _check_services(probe: ClusterProbe, settings: Settings) -> tuple[Check, str]:
+    """Ports per node, straight from the cluster: no second address to configure."""
+    result = await probe.query("SELECT RAW nodes FROM system:nodes")
+    if not result.ok:
+        return (Check("Couchbase services", "fail", result.message[:60],
+                      "could not read system:nodes; the account may lack cluster-read "
+                      "permission"), settings.management_url)
+
+    services: set[str] = set()
+    ports: dict[str, int] = {}
+    node_address = ""
+    for node in result.rows:
+        services.update(node.get("services") or [])
+        ports.update(node.get("ports") or {})
+        # `name` is host:port of the node's MANAGEMENT endpoint; the mgmt port is not
+        # listed among `ports`, which trips anyone looking for it there.
+        node_address = node_address or str(node.get("name", ""))
 
     missing = [s for s in ("kv", "n1ql", "index") if s not in services]
-    checks.append(
-        Check("Couchbase services", "ok", ", ".join(services)) if not missing
-        else Check("Couchbase services", "fail", ", ".join(services) or "none",
-                   f"missing {', '.join(missing)}; cbcodesearch needs Data, Query and Index on "
-                   "the cluster")
-    )
     if missing:
-        return checks
+        return (Check("Couchbase services", "fail", ", ".join(sorted(services)) or "none",
+                      f"missing {', '.join(missing)}; cbcodesearch needs Data, Query and Index on "
+                      "the cluster"), settings.management_url)
 
-    checks.append(await _check_vector_support(client, mgmt))
-
-    bucket_url = f"{mgmt}/pools/default/buckets/{settings.bucket}"
-    try:
-        bucket = await client.get(bucket_url)
-    except Exception as exc:  # noqa: BLE001
-        checks.append(Check(f"bucket {settings.bucket!r}", "fail", type(exc).__name__, str(exc)))
-        return checks
-
-    if bucket.status_code == 200:
-        quota = bucket.json().get("quota", {}).get("rawRAM", 0) // (1024 * 1024)
-        checks.append(Check(f"bucket {settings.bucket!r}", "ok", f"{quota} MB quota"))
-    elif bucket.status_code == 404:
-        checks.append(Check(f"bucket {settings.bucket!r}", "fail", "does not exist",
-                            "create it, or set COUCHBASE_BUCKET to an existing bucket. "
-                            "`index` will not create it for you"))
-    else:
-        checks.append(Check(f"bucket {settings.bucket!r}", "fail", f"HTTP {bucket.status_code}",
-                            "unexpected response from the buckets API"))
-    return checks
+    # Derived, not declared. The explicit setting stays available for networks where the
+    # address a node advertises is not the one we can reach.
+    management_url = settings.management_url or (f"http://{node_address}" if node_address else "")
+    detail = ", ".join(sorted(services))
+    if "indexHttp" in ports:
+        detail += f"  (index API on {ports['indexHttp']})"
+    return Check("Couchbase services", "ok", detail), management_url
 
 
-async def _check_vector_support(client: httpx.AsyncClient, mgmt: str) -> Check:
+async def _check_vector_support(probe: ClusterProbe) -> Check:
     """Prove the vector functions exist, without creating anything.
 
     See `_VECTOR_FUNCTIONS`: calling one on a literal is rejected with 10511 when the
     function is present and 3000 when it is not, so the probe needs no data.
     """
-    try:
-        node_services = (await client.get(f"{mgmt}/pools/default/nodeServices")).json()
-        ext = node_services["nodesExt"][0]
-        host = ext.get("hostname") or httpx.URL(mgmt).host
-        port = ext["services"]["n1ql"]
-    except Exception as exc:  # noqa: BLE001
-        return Check("vector search available", "fail", type(exc).__name__,
-                     "could not locate the Query service via /pools/default/nodeServices")
-
-    query_url = f"http://{host}:{port}/query/service"
     present: list[str] = []
     for function in _VECTOR_FUNCTIONS:
-        statement = f'SELECT RAW {function.upper()}([1.0,0.0],[0.0,1.0],"COSINE")'
-        try:
-            body = await _query(client, query_url, statement)
-        except Exception as exc:  # noqa: BLE001
-            return Check("vector search available", "fail", type(exc).__name__,
-                         f"the Query service at {query_url} did not answer")
-        code = (body.get("errors") or [{}])[0].get("code")
-        if code == _FIELD_SPEC_ERROR:
+        result = await probe.query(f'SELECT RAW {function.upper()}([1.0,0.0],[0.0,1.0],"COSINE")')
+        if result.code == _FIELD_SPEC_ERROR:
             present.append(function)
-        elif code == _UNKNOWN_FUNCTION_ERROR:
+        elif result.code == _UNKNOWN_FUNCTION_ERROR:
             return Check("vector search available", "fail", f"{function} not available",
                          "this build has no vector search; cbcodesearch needs Couchbase 8.0+ "
                          "Enterprise with the Index service")
         else:
-            return Check("vector search available", "warn", f"{function}: unexpected {code}",
+            return Check("vector search available", "warn",
+                         f"{function}: unexpected {result.code}",
                          "the probe could not confirm vector support; searching may still work")
 
-    try:
-        fusion = await _query(client, query_url,
-                             'SELECT RAW f FROM RECIPROCAL_FUSION({"scorer":"rrf","limit":1}, '
-                             '[{"id":"a"}], [{"id":"b"}]) AS f')
-    except Exception as exc:  # noqa: BLE001
-        return Check("vector search available", "fail", type(exc).__name__, "query service failed")
-
-    if fusion.get("status") != "success":
+    fusion = await probe.query(_FUSION_PROBE)
+    if not fusion.ok:
         return Check("vector search available", "fail", "reciprocal_fusion unavailable",
                      "server-side fusion is missing; set CBCODESEARCH_FUSION=client to fall back "
                      "to client-side ranking")
@@ -227,17 +259,37 @@ async def _check_vector_support(client: httpx.AsyncClient, mgmt: str) -> Check:
     return Check("vector search available", "ok", ", ".join(present))
 
 
+async def _check_bucket(probe: ClusterProbe, settings: Settings) -> Check:
+    result = await probe.query("SELECT RAW name FROM system:buckets")
+    if not result.ok:
+        return Check(f"bucket {settings.bucket!r}", "fail", result.message[:60],
+                     "could not list buckets")
+    names = [str(n) for n in result.rows]
+    if settings.bucket in names:
+        return Check(f"bucket {settings.bucket!r}", "ok", "exists")
+    available = ", ".join(sorted(names)[:6]) or "none"
+    return Check(f"bucket {settings.bucket!r}", "fail", f"does not exist (have: {available})",
+                 "create it, or set COUCHBASE_BUCKET to an existing bucket. "
+                 "`index` will not create it for you")
+
+
 async def check_ollama(settings: Settings, client: httpx.AsyncClient) -> list[Check]:
     host = settings.ollama_host
     try:
         response = await client.get(f"{host}/api/tags")
     except Exception as exc:  # noqa: BLE001
-        return [Check("Ollama reachable", "fail", host,
-                      _unreachable(host, exc, "Ollama", _OLLAMA_HINT))]
+        hint = f"Start it with `ollama serve`, or set OLLAMA_HOST. {_WHERE}"
+        if isinstance(exc, httpx.TimeoutException):
+            detail = f"{host} accepted the connection but did not answer. {hint}"
+        elif isinstance(exc, httpx.ConnectError):
+            detail = f"nothing is listening on {host}. {hint}"
+        else:
+            detail = f"{host} did not speak HTTP ({type(exc).__name__}). {hint}"
+        return [Check("Ollama reachable", "fail", host, detail)]
 
     if response.status_code != 200:
         return [Check("Ollama reachable", "fail", f"HTTP {response.status_code} from {host}",
-                      "OLLAMA_HOST does not look like an Ollama server")]
+                      f"OLLAMA_HOST does not look like an Ollama server. {_WHERE}")]
 
     checks = [Check("Ollama reachable", "ok", host)]
     models = response.json().get("models", [])
@@ -282,57 +334,18 @@ async def check_ollama(settings: Settings, client: httpx.AsyncClient) -> list[Ch
     return checks
 
 
-def env_file_keys(path: Path | None = None) -> set[str]:
-    """Which settings `~/.cbcodesearch/.env` already supplies.
+def registration_line(env_file: str | Path | None = None) -> str:
+    """The copy-pasteable `claude mcp add`.
 
-    The server process inherits `HOME`, so it reads the same file. Anything in there
-    need not be repeated on the command line; repeating it puts one setting in two
-    places, which is how they drift apart.
+    Deliberately carries **no settings of its own**. Either the client's environment
+    already has them, or an env file is named; naming the file beats copying its contents
+    onto a command line that ends up in shell history, a README or a ticket. Cluster
+    credentials are never printed.
     """
-    path = path or DEFAULT_ENV_FILE
-    try:
-        text = path.read_text()
-    except OSError:
-        return set()
-    keys = set()
-    for line in text.splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            keys.add(line.split("=", 1)[0].strip().upper())
-    return keys
-
-
-def registration_line(settings: Settings, from_env_file: set[str] | None = None) -> str:
-    """The copy-pasteable `claude mcp add`, carrying only what the server cannot get for
-    itself.
-
-    The password is deliberately *not* echoed: this line is made to be pasted into a
-    shell, a README or a ticket.
-    """
-    # The field defaults, NOT `Settings(_env_file=None)`: that still reads the process
-    # environment, so every configured value would equal its "default" and the line
-    # would omit exactly the settings that need carrying over.
-    defaults = {name: f.default for name, f in Settings.model_fields.items()}
-    supplied = env_file_keys() if from_env_file is None else from_env_file
-    env: list[str] = []
-    for name, alias in (
-        ("connection_string", "COUCHBASE_CONNECTION_STRING"),
-        ("username", "COUCHBASE_USERNAME"),
-        ("bucket", "COUCHBASE_BUCKET"),
-        ("scope", "COUCHBASE_SCOPE"),
-        ("management_url", "COUCHBASE_MANAGEMENT_URL"),
-        ("ollama_host", "OLLAMA_HOST"),
-        ("ollama_model", "OLLAMA_MODEL"),
-    ):
-        value = getattr(settings, name)
-        if value and value != defaults[name] and alias not in supplied:
-            env.append(f"--env {alias}={shlex.quote(str(value))}")
-    if settings.password and "COUCHBASE_PASSWORD" not in supplied:
-        env.append("--env COUCHBASE_PASSWORD=<your password>")
-    # quote per token: quoting the whole command would make `python -m cbcodesearch` one
-    # (nonexistent) filename
-    command = " ".join(shlex.quote(part) for part in server_command())
-    return "claude mcp add cbcodesearch " + (" ".join(env) + " " if env else "") + f"-- {command} serve"
+    command = [shlex.quote(part) for part in server_command()]
+    if env_file:
+        command += ["--env-file", shlex.quote(str(Path(env_file).expanduser().resolve()))]
+    return "claude mcp add cbcodesearch -- " + " ".join(command) + " serve"
 
 
 def server_command() -> list[str]:
@@ -354,32 +367,41 @@ def server_command() -> list[str]:
     return [sys.executable, "-m", "cbcodesearch"]
 
 
-async def run_checks(settings: Settings, client: httpx.AsyncClient | None = None) -> Report:
+async def run_checks(
+    settings: Settings,
+    client: httpx.AsyncClient | None = None,
+    probe: ClusterProbe | None = None,
+    env_file: str | Path | None = None,
+) -> Report:
     report = Report()
     own_client = client is None
-    client = client or httpx.AsyncClient(
-        auth=(settings.username, settings.password), timeout=TIMEOUT
-    )
+    own_probe = probe is None
+    client = client or httpx.AsyncClient(timeout=HTTP_TIMEOUT)
+    probe = probe or ClusterProbe(settings)
     try:
-        report.add(*await check_couchbase(settings, client))
+        checks, management_url = await check_couchbase(settings, probe)
+        report.add(*checks)
+        report.management_url = management_url
         report.add(*await check_ollama(settings, client))
     finally:
         if own_client:
             await client.aclose()
+        if own_probe:
+            await probe.close()
 
     report.add(
         Check("credential roles", "skip", "", "checked from Phase 2, once DDL needs them"),
         Check("embedding dimension probe", "skip", "", "checked from Phase 4, with the "
               "embedding client"),
     )
-    report.register_line = registration_line(settings)
+    report.register_line = registration_line(env_file)
     return report
 
 
 _GLYPH = {"ok": "✓", "fail": "✗", "warn": "!", "skip": "·"}
 
 
-def render(report: Report) -> str:
+def render(report: Report, settings: Settings | None = None) -> str:
     lines = ["", "cbcodesearch doctor", ""]
     for check in report.checks:
         lines.append(f"  {_GLYPH[check.status]} {check.name:<32} {check.detail}".rstrip())
@@ -389,20 +411,23 @@ def render(report: Report) -> str:
     if report.failed:
         lines.append(f"{len(report.failed)} check(s) failed; cbcodesearch will not work until they pass.")
     else:
+        if settings is not None:
+            lines += [
+                f"  embedding model     {settings.ollama_model} @ {settings.ollama_host}",
+                (f"  cluster             {settings.connection_string} as "
+                 f"{settings.username or '<no username>'}"),
+                f"  bucket.scope        {settings.bucket}.{settings.scope}",
+                f"  management (found)  {report.management_url or 'n/a'}",
+                "",
+            ]
         lines += ["Everything cbcodesearch needs is in place. Register it with Claude Code:", "",
                   f"  {report.register_line}"]
-        if "<your password>" in report.register_line:
-            lines.append("")
-            lines.append("  (fill in the password; it is not echoed here on purpose)")
-        elif "--env" not in report.register_line and DEFAULT_ENV_FILE.exists():
-            lines.append("")
-            lines.append(f"  (settings come from {DEFAULT_ENV_FILE}, which the server reads too)")
     lines.append("")
     return "\n".join(lines)
 
 
-def main(settings: Settings | None = None) -> int:
-    settings = settings or load_settings()
-    report = asyncio.run(run_checks(settings))
-    print(render(report))
+def main(settings: Settings | None = None, env_file: str | Path | None = None) -> int:
+    settings = settings or load_settings(env_file=env_file)
+    report = asyncio.run(run_checks(settings, env_file=env_file))
+    print(render(report, settings))
     return 1 if report.failed else 0

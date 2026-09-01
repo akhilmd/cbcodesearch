@@ -1,7 +1,13 @@
 """env -> Settings (pydantic-settings) and the config fingerprint. [spec §7.3, P4]
 
-Resolution order is process env -> `~/.cbcodesearch/.env` -> defaults, which pydantic-settings
-does natively (init args > env > dotenv > defaults).
+Resolution order is process env -> an **explicitly named** env file -> defaults, which
+pydantic-settings does natively (init args > env > dotenv > defaults).
+
+There is deliberately **no implicit config file path**. An earlier design read
+`~/.cbcodesearch/.env` if it existed, which puts cluster credentials in a dotfile nobody asked
+for and nothing points at, silently changing what every command does. The file must be
+named (`--env-file PATH` or `CBCODESEARCH_ENV_FILE`), so where credentials live is always the
+user's decision and always visible in the command that used them.
 
 **Nothing here is required.** `Settings()` must succeed with an empty environment so that
 `cbcodesearch --version` and `cbcodesearch doctor` work on an unconfigured machine; "is this usable"
@@ -18,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -56,14 +63,16 @@ OLLAMA_MAX_BATCH = 170
 #: limit=1000; the latency/recall curve that should set it properly is measured in step 5.x.
 ARM_LIMIT_CAP = 200
 
-DEFAULT_ENV_FILE = Path.home() / ".cbcodesearch" / ".env"
+#: Names an env file for the MCP server, which gets no command line of its own beyond
+#: what the registration line carries.
+ENV_FILE_VAR = "CBCODESEARCH_ENV_FILE"
 
 
 class Settings(BaseSettings):
     """Every `COUCHBASE_*` / `OLLAMA_*` / `CBCODESEARCH_*` variable of spec §7.3."""
 
     model_config = SettingsConfigDict(
-        env_file=DEFAULT_ENV_FILE,
+        env_file=None,  # never implicit; see `resolve_env_file`
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
@@ -77,9 +86,10 @@ class Settings(BaseSettings):
     password: str = Field("", alias="COUCHBASE_PASSWORD")
     bucket: str = Field("cbcodesearch", alias="COUCHBASE_BUCKET")
     scope: str = Field("_default", alias="COUCHBASE_SCOPE")
-    #: Index build progress is only available over the management REST API and cannot be
-    #: derived from the connection string (a cluster_run node puts it on :9000).
-    management_url: str = Field("http://localhost:8091", alias="COUCHBASE_MANAGEMENT_URL")
+    #: Optional override. The management endpoint is normally **derived** from the
+    #: cluster (`system:nodes` reports every node's ports); this is only for setups where
+    #: the advertised address is not the one we can reach.
+    management_url: str = Field("", alias="COUCHBASE_MANAGEMENT_URL")
 
     # -- Ollama ------------------------------------------------------------------------
     ollama_host: str = Field("http://127.0.0.1:11434", alias="OLLAMA_HOST")
@@ -255,6 +265,19 @@ def describe_mismatch(mine: dict[str, Any], recorded: dict[str, Any]) -> str:
 ValidationError_ = ValidationError
 
 
-def load_settings(**overrides: Any) -> Settings:
-    """Build Settings. Overrides are for tests and the CLI, and win over everything."""
-    return Settings(**overrides)
+def resolve_env_file(explicit: str | Path | None = None) -> Path | None:
+    """Which env file to read, if any: `--env-file` > `CBCODESEARCH_ENV_FILE` > none."""
+    named = explicit if explicit is not None else os.environ.get(ENV_FILE_VAR)
+    return Path(named).expanduser() if named else None
+
+
+def load_settings(env_file: str | Path | None = None, **overrides: Any) -> Settings:
+    """Build Settings. Overrides are for tests and the CLI, and win over everything.
+
+    Raises FileNotFoundError when a file was explicitly named and is not there: silently
+    falling back to defaults would run against the wrong cluster while looking fine.
+    """
+    path = resolve_env_file(env_file)
+    if path is not None and not path.is_file():
+        raise FileNotFoundError(path)
+    return Settings(_env_file=path, **overrides)
