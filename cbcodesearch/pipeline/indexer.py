@@ -22,6 +22,10 @@ serves a vector computed for other text.
 logged, counted and skipped. An embedding failure aborts the pass (P-INV-18): a partial index
 is worse than none because nothing downstream can tell. The exception is a single chunk the
 model cannot hold, which the embedding client reports as a skip.
+
+The pass ends by building the vector indexes (§4.7). BHIVE trains on real data, so the indexes
+cannot exist before the load (P-INV-3), and deferring them would leave the first search after
+a first index with a loaded collection nothing can query.
 """
 
 from __future__ import annotations
@@ -44,6 +48,7 @@ from ..sparse.bm25 import encode_tokens
 from ..sparse.tokenizer import tokenize
 from ..store import keys as k
 from ..store.couchbase import CouchbaseStore, process_identity
+from ..store.indexes import IndexManager
 from ..store.schema import Chunk, FileManifest, utc_now
 from ..store.stats import StatsStore, df_delta_for
 
@@ -111,6 +116,10 @@ class IndexResult:
     oversized: int = 0
     duration_seconds: float = 0.0
     failures: list[tuple[str, str]] = field(default_factory=list)
+    #: Index names this pass created and built (P-INV-3: after the load, never before).
+    #: Empty on a re-index of a codebase whose indexes are already online.
+    indexes_built: tuple[str, ...] = ()
+    index_build_seconds: float = 0.0
 
     @property
     def rate(self) -> float:
@@ -131,6 +140,9 @@ class IndexResult:
             parts.append(f"{self.oversized} too long to embed")
         if self.files_failed:
             parts.append(f"{self.files_failed} files failed")
+        if self.indexes_built:
+            parts.append(f"built {', '.join(self.indexes_built)} "
+                         f"in {self.index_build_seconds:.1f}s")
         return ", ".join(parts) + f" in {self.duration_seconds:.1f}s"
 
 
@@ -192,9 +204,28 @@ async def build_index(root: str | Path, settings: Settings, *, rebuild: bool = F
 
         result = IndexResult(codebase_path=str(resolved), collection=collection,
                              dimension=info.dimension, fingerprint=meta.fingerprint)
-        await _run(resolved, settings, store, embedder, collection, result,
-                   probe_existing=existed and not rebuild,
-                   on_progress=on_progress, started=started)
+        progress = await _run(resolved, settings, store, embedder, collection, result,
+                              probe_existing=existed and not rebuild,
+                              on_progress=on_progress, started=started)
+
+        def stage(name: str) -> None:
+            if on_progress is not None:
+                progress.stage = name
+                progress.elapsed_seconds = time.monotonic() - started
+                on_progress(progress)
+
+        # Only now: BHIVE trains its codebook on real data, so an index created before the
+        # load has nothing to train on (P-INV-3). Building here also means the first search
+        # after a first index needs no separate step to become servable.
+        if result.stored or result.already_present:
+            stage("building indexes")
+            outcome = await IndexManager(store, collection,
+                                         codebase_path=str(resolved)).ensure(
+                dimension=info.dimension)
+            result.indexes_built = outcome.built
+            result.index_build_seconds = outcome.duration_seconds
+        stage("done")
+
         result.duration_seconds = time.monotonic() - started
         log.info("indexed %s into %s: %s", resolved, collection, result.summary())
         return result
@@ -209,7 +240,7 @@ async def _run(root: Path, settings: Settings, store: CouchbaseStore,
                embedder: OllamaEmbedder, collection: str, result: IndexResult,
                *, probe_existing: bool,
                on_progress: Callable[[IndexProgress], None] | None,
-               started: float) -> None:
+               started: float) -> IndexProgress:
     stats = StatsStore(store, collection)
     scanned = scan(root, max_file_bytes=settings.max_file_bytes,
                    custom_patterns=settings.custom_ignore_patterns)
@@ -272,10 +303,12 @@ async def _run(root: Path, settings: Settings, store: CouchbaseStore,
     if manifests:
         await store.insert_many(collection, manifests)
 
-    progress.stage = "done"
+    # Not "done": the DDL still has to run, and a caller told the pass had finished would
+    # show a completed index while the collection was still unsearchable.
     progress.chunks_written = result.stored + result.already_present
     progress.embedded, progress.reused = result.embedded, result.reused
     report(force_report=True)
+    return progress
 
 
 def _manifest(relative_path: str, raw: bytes, scanned_file, chunks: Sequence[PackedChunk],

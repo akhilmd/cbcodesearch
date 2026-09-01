@@ -1,0 +1,395 @@
+"""Vector index DDL, the build lifecycle, and the servability guard. [spec §4.7]
+
+Three Phase 0 rules shape everything here, each a measurement rather than a preference:
+
+**Build after the load, once (P-INV-3/4).** BHIVE is IVF-based and trains its codebook on
+real data, so indexes are created *after* the documents with `defer_build: true`, then one
+`BUILD INDEX` names all of them so the collection is scanned once.
+
+**Two vector indexes, never one (§4.8).** The engine rejects more than one vector key per
+index, so dense and sparse are separate BHIVE indexes combined in the query layer. Both carry
+`INCLUDE (relativePath, fileExtension)` for *correctness*: without it a filtered search returns
+zero rows with no error and the index still in the plan (P-INV-27).
+
+**"Online" is not "servable" (P-INV-6/24).** A vector scan over the wrong field is accepted:
+`dist: null` rows, system documents first, and a fallback to a full primary scan that takes
+minutes on a real corpus. Sargability governs index *selection*, not expression validity, so
+a typo yields a silently wrong answer. The guard `EXPLAIN`s each arm once per collection per
+process and asserts the expected index appears and no primary scan does. The arm statements
+live here for that reason: the statement whose plan we assert on must be the one we run.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+
+from . import keys as k
+from .couchbase import CouchbaseStore, StoreError
+from .lease import LeaseHeld, LeaseManager
+
+log = logging.getLogger(__name__)
+
+DENSE_INDEX = "ix_dense"
+SPARSE_INDEX = "ix_sparse"
+#: A *named* primary index, so it can be deferred and built in the same `BUILD INDEX` as
+#: the vector indexes (an unnamed `CREATE PRIMARY INDEX` cannot be). It exists for
+#: inspection and status queries, and it is also what makes a mis-typed vector scan degrade
+#: silently instead of failing, the hazard `verify_plan` exists to catch.
+PRIMARY_INDEX = "ix_primary"
+
+#: The vector indexes, in the order a search would prefer to report them.
+VECTOR_INDEXES = (DENSE_INDEX, SPARSE_INDEX)
+ALL_INDEXES = (PRIMARY_INDEX, *VECTOR_INDEXES)
+
+#: Any field ever used as a search filter must be an INCLUDE column on **both** vector
+#: indexes (P-INV-27), and adding one later requires a rebuild.
+INCLUDE_FIELDS = ("relativePath", "fileExtension")
+
+#: Centroids are chosen by the engine (P-INV-5): the `1.5·√N` folklore lost head-to-head
+#: to auto-density on both legs.
+DENSE_DESCRIPTION = "IVF,SQ8"
+SPARSE_DESCRIPTION = "IVF"
+
+#: Scan parameters shared by every arm. `nprobes` is the Phase 0 value; `topNScan` is not
+#: optional: the server's default grows sub-linearly with the limit (≈75 + limit/8), so a
+#: deep arm is silently starved unless it passes `topNScan >= arm_k` (P-INV-23).
+NPROBES = 8
+RERANK = True
+
+BUILD_TIMEOUT_SECONDS = 1800.0
+BUILD_POLL_SECONDS = 1.0
+#: How long to wait for another process's DDL lease before giving up on the build. The
+#: builder polls the same index states we do, so a loser simply waits for the winner.
+DDL_LEASE_WAIT_SECONDS = 60.0
+
+ONLINE = "online"
+
+
+class IndexMissing(StoreError):
+    """No servable vector index; the message says which, in what state, and what to do."""
+
+    def __init__(self, collection: str, states: dict[str, str], codebase_path: str = "") -> None:
+        detail = ", ".join(f"{name}: {states.get(name, 'absent')}" for name in VECTOR_INDEXES)
+        target = codebase_path or "<path>"
+        building = any(states.get(name) not in (None, ONLINE) for name in VECTOR_INDEXES)
+        advice = ("the build is still in progress; retry in a moment" if building else
+                  f"vector indexes are built at the end of indexing; run "
+                  f"`cbcodesearch index {target}` to build them")
+        super().__init__(f"no servable vector index on {collection} ({detail}): {advice}")
+        self.collection = collection
+        self.states = states
+
+
+class IndexNotServable(StoreError):
+    """The index exists and is online, but the plan does not use it (P-INV-24).
+
+    Raised instead of returning the query's answer, because the answer would be a full
+    primary scan: wrong, unbounded, and indistinguishable from a correct one at the API.
+    """
+
+
+class IndexBuildFailed(StoreError):
+    pass
+
+
+def dense_ddl(keyspace: str, dimension: int) -> str:
+    include = ", ".join(INCLUDE_FIELDS)
+    return (f"CREATE VECTOR INDEX {DENSE_INDEX} IF NOT EXISTS ON {keyspace}"
+            f"(dense_vector VECTOR) INCLUDE ({include}) USING GSI "
+            f'WITH {{"dimension": {dimension}, "similarity": "COSINE", '
+            f'"description": "{DENSE_DESCRIPTION}", "defer_build": true}}')
+
+
+def sparse_ddl(keyspace: str) -> str:
+    include = ", ".join(INCLUDE_FIELDS)
+    # Similarity is always DOT for a sparse index (the engine fixes it), so it is stated
+    # rather than configured.
+    return (f"CREATE VECTOR INDEX {SPARSE_INDEX} IF NOT EXISTS ON {keyspace}"
+            f"(sparse_vector SPARSE VECTOR) INCLUDE ({include}) USING GSI "
+            f'WITH {{"similarity": "DOT", "description": "{SPARSE_DESCRIPTION}", '
+            f'"defer_build": true}}')
+
+
+def primary_ddl(keyspace: str) -> str:
+    return (f"CREATE PRIMARY INDEX {PRIMARY_INDEX} IF NOT EXISTS ON {keyspace} "
+            f'USING GSI WITH {{"defer_build": true}}')
+
+
+def build_ddl(keyspace: str, names: list[str]) -> str:
+    return f"BUILD INDEX ON {keyspace}({', '.join(names)})"
+
+
+def dense_arm(keyspace: str, *, vector: str, limit: int, alias: str = "d",
+              where: str = "") -> str:
+    """One dense ANN arm, projecting `id` only (P9).
+
+    `vector` is the SQL++ expression naming the query vector: a `$parameter` when the arm
+    runs standalone, a CTE name inside a fusion statement. Never an inlined literal: that
+    made the fusion statement 17,672 characters and bought nothing.
+    """
+    filter_clause = f"WHERE {where} " if where else ""
+    return (f'SELECT RAW {{"id": META({alias}).id}} FROM {keyspace} AS {alias} '
+            f'{filter_clause}ORDER BY APPROX_VECTOR_DISTANCE({alias}.dense_vector, '
+            f'{vector}, "COSINE", {NPROBES}, {str(RERANK).lower()}, {limit}) ASC '
+            f'LIMIT {limit}')
+
+
+def sparse_arm(keyspace: str, *, vector: str, limit: int, alias: str = "s",
+               where: str = "") -> str:
+    """One sparse ANN arm. Distance is a negated dot product, so ascending is still best."""
+    filter_clause = f"WHERE {where} " if where else ""
+    return (f'SELECT RAW {{"id": META({alias}).id}} FROM {keyspace} AS {alias} '
+            f'{filter_clause}ORDER BY SPARSE_VECTOR_DISTANCE({alias}.sparse_vector, '
+            f'{vector}, {NPROBES}, {limit}) ASC LIMIT {limit}')
+
+
+#: The arm each vector index must serve, for the plan assertion.
+ARMS = {DENSE_INDEX: dense_arm, SPARSE_INDEX: sparse_arm}
+
+
+@dataclass(frozen=True)
+class BuildOutcome:
+    """What `ensure()` did. `created` and `built` are separate because the common case (a
+    re-index of an already-indexed codebase) creates and builds nothing, and reporting that
+    as a build would make an idle pass look like work."""
+
+    created: tuple[str, ...] = ()
+    built: tuple[str, ...] = ()
+    waited_for_other: bool = False
+    duration_seconds: float = 0.0
+    states: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def online(self) -> bool:
+        return all(self.states.get(name) == ONLINE for name in VECTOR_INDEXES)
+
+
+@dataclass(frozen=True)
+class Servability:
+    """Which arms a search may actually run.
+
+    Fusion needs both; one online arm is a legitimate degraded search (§4.8) and zero is an
+    error, never a query: a query without a servable index is a full primary scan.
+    """
+
+    collection: str
+    arms: frozenset[str]
+    states: dict[str, str]
+    codebase_path: str = ""
+
+    @property
+    def dense(self) -> bool:
+        return DENSE_INDEX in self.arms
+
+    @property
+    def sparse(self) -> bool:
+        return SPARSE_INDEX in self.arms
+
+    @property
+    def fusable(self) -> bool:
+        return self.dense and self.sparse
+
+    def require(self) -> Servability:
+        if not self.arms:
+            raise IndexMissing(self.collection, self.states, self.codebase_path)
+        return self
+
+
+class IndexManager:
+    """The index lifecycle of one collection: create, build, verify, drop."""
+
+    def __init__(self, store: CouchbaseStore, collection: str, *,
+                 codebase_path: str = "") -> None:
+        self.store = store
+        self.collection = collection
+        self.codebase_path = codebase_path
+        #: Arms whose plan this process has already asserted on. One EXPLAIN per arm per
+        #: collection per process is the whole cost of the P-INV-24 guard.
+        self._verified: set[str] = set()
+
+    @property
+    def keyspace(self) -> str:
+        return self.store.keyspace(self.collection)
+
+    # -- state -------------------------------------------------------------------------
+
+    async def states(self) -> dict[str, str]:
+        """`{index name: state}` for this collection. Absent indexes are simply absent."""
+        rows = await self.store.query(
+            "SELECT name, state FROM system:indexes "
+            "WHERE bucket_id = $bucket AND scope_id = $scope AND keyspace_id = $collection",
+            named_parameters={"bucket": self.store.settings.bucket,
+                              "scope": self.store.settings.scope,
+                              "collection": self.collection})
+        return {row["name"]: row["state"] for row in rows}
+
+    async def servability(self, *, dimension: int, verify: bool = True) -> Servability:
+        """Which arms are online *and* actually served by their index.
+
+        The plan assertion runs here rather than at search time so a mis-typed field or a
+        schema drift is reported as an error on the first search of a process, not absorbed
+        into a slow, silently wrong result set.
+        """
+        states = await self.states()
+        arms = set()
+        for name in VECTOR_INDEXES:
+            if states.get(name) != ONLINE:
+                continue
+            if verify:
+                try:
+                    await self.verify_arm(name, dimension=dimension)
+                except IndexNotServable:
+                    log.error("%s is online but does not serve its arm on %s",
+                              name, self.collection)
+                    raise
+            arms.add(name)
+        return Servability(self.collection, frozenset(arms), states, self.codebase_path)
+
+    # -- plan assertion (P-INV-24) -----------------------------------------------------
+
+    async def verify_arm(self, name: str, *, dimension: int) -> None:
+        """`EXPLAIN` one arm and assert the index serves it. Cached per process."""
+        if name in self._verified:
+            return
+        arm = ARMS[name]
+        parameter = "$qv" if name == DENSE_INDEX else "$sq"
+        # EXPLAIN never evaluates the scan, so the probe vector only has to have the right
+        # shape: a zero dense vector of the declared dimension, one sparse term.
+        value = [0.0] * dimension if name == DENSE_INDEX else [[0], [1.0]]
+        await self.verify_plan(arm(self.keyspace, vector=parameter, limit=1),
+                               expect=name, parameters={parameter[1:]: value})
+        self._verified.add(name)
+
+    async def verify_plan(self, statement: str, *, expect: str,
+                          parameters: dict | None = None) -> None:
+        """Assert that `statement` is served by `expect` and never by a primary scan.
+
+        Both halves matter. A missing index name means the arm is being served by
+        something else; a `PrimaryScan` means it is being served by everything.
+        """
+        rows = await self.store.query("EXPLAIN " + statement,
+                                      named_parameters=parameters or {})
+        plan = json.dumps(rows)
+        problems = []
+        if expect not in plan:
+            problems.append(f"{expect} does not appear in the plan")
+        for marker in ("PrimaryScan", "#primary"):
+            if marker in plan:
+                problems.append(f"{marker} appears in the plan")
+        if problems:
+            raise IndexNotServable(
+                f"{self.collection}: {', '.join(problems)}. A vector scan over a field "
+                f"the index does not cover is accepted and silently becomes a full scan "
+                f"(P-INV-24). Statement: {statement}")
+
+    # -- lifecycle ---------------------------------------------------------------------
+
+    async def ensure(self, *, dimension: int, timeout: float = BUILD_TIMEOUT_SECONDS,
+                     ) -> BuildOutcome:
+        """Create whatever is missing, build whatever is not online, wait for online.
+
+        Idempotent and safe to call on every index run: when everything is already online
+        this is one `system:indexes` query.
+
+        Held under `__lease:ddl__`, so several servers reaching an unindexed codebase at once
+        produce one build. A loser does not fail; it waits for the winner's build, which is
+        what it wanted.
+        """
+        started = time.monotonic()
+        states = await self.states()
+        if all(states.get(name) == ONLINE for name in ALL_INDEXES):
+            return BuildOutcome(states=states, duration_seconds=time.monotonic() - started)
+
+        manager = LeaseManager(self.store, self.collection)
+        try:
+            async with manager.hold(k.DDL_LEASE_KEY, stage="building indexes"):
+                outcome = await self._build(dimension=dimension, timeout=timeout,
+                                            started=started)
+        except LeaseHeld as held:
+            log.info("another process is building indexes on %s (%s); waiting",
+                     self.collection, held.holder.holder if held.holder else "unknown")
+            states = await self._wait_online(VECTOR_INDEXES, timeout=timeout)
+            return BuildOutcome(waited_for_other=True, states=states,
+                                duration_seconds=time.monotonic() - started)
+        return outcome
+
+    async def _build(self, *, dimension: int, timeout: float, started: float) -> BuildOutcome:
+        states = await self.states()
+        created = []
+        for name, statement in ((PRIMARY_INDEX, primary_ddl(self.keyspace)),
+                                (DENSE_INDEX, dense_ddl(self.keyspace, dimension)),
+                                (SPARSE_INDEX, sparse_ddl(self.keyspace))):
+            if name in states:
+                continue
+            await self.store.query(statement)
+            created.append(name)
+
+        pending = [name for name in ALL_INDEXES if states.get(name) != ONLINE]
+        if not pending:
+            return BuildOutcome(created=tuple(created), states=states,
+                                duration_seconds=time.monotonic() - started)
+
+        # One BUILD for every deferred index, so the collection is scanned once (P-INV-4).
+        build_error: Exception | None = None
+        try:
+            await self.store.query(build_ddl(self.keyspace, pending))
+        except Exception as exc:  # noqa: BLE001  # a build already in flight is not a failure
+            # An index already building rejects a second BUILD, and so does a collection with
+            # nothing to train on. Only what the states do next tells which, so the error is
+            # carried into the wait.
+            build_error = exc
+            log.debug("BUILD INDEX on %s: %s", self.collection, exc)
+
+        states = await self._wait_online(pending, timeout=timeout, build_error=build_error)
+        return BuildOutcome(created=tuple(created), built=tuple(pending), states=states,
+                            duration_seconds=time.monotonic() - started)
+
+    async def _wait_online(self, names, *, timeout: float,
+                           build_error: Exception | None = None) -> dict[str, str]:
+        deadline = time.monotonic() + timeout
+        while True:
+            states = await self.states()
+            if all(states.get(name) == ONLINE for name in names):
+                return states
+            if time.monotonic() >= deadline:
+                detail = ", ".join(f"{name}: {states.get(name, 'absent')}" for name in names)
+                message = (f"indexes on {self.collection} were not online after "
+                           f"{timeout:.0f}s ({detail})")
+                if build_error is not None:
+                    # The build itself was refused, most often because the collection holds
+                    # no documents to train on: P-INV-3 arriving late.
+                    message += f"; BUILD INDEX said: {build_error}"
+                raise IndexBuildFailed(message)
+            await asyncio.sleep(BUILD_POLL_SECONDS)
+
+    async def drop(self, *, missing_ok: bool = True) -> list[str]:
+        """Drop every index we own. Documents and vectors survive: the index holds only
+        the partition over vectors the documents already carry, so a rebuild re-trains the
+        codebook from what is stored and re-embeds nothing."""
+        states = await self.states()
+        dropped = []
+        for name in ALL_INDEXES:
+            if name not in states and missing_ok:
+                continue
+            await self.store.query(f"DROP INDEX {name} IF EXISTS ON {self.keyspace}")
+            dropped.append(name)
+        self._verified.clear()
+        return dropped
+
+    async def rebuild(self, *, dimension: int,
+                      timeout: float = BUILD_TIMEOUT_SECONDS) -> BuildOutcome:
+        """Drop and build again, under one DDL lease (P14's churn-gated rebuild, and the
+        escape hatch behind `index --rebuild`).
+
+        Drop and create are one critical section on purpose: a search arriving between them
+        would see a collection with no index at all and report it as unindexed.
+        """
+        started = time.monotonic()
+        manager = LeaseManager(self.store, self.collection)
+        async with manager.hold(k.DDL_LEASE_KEY, stage="rebuilding indexes"):
+            await self.drop()
+            return await self._build(dimension=dimension, timeout=timeout, started=started)

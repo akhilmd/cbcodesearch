@@ -10,6 +10,8 @@ manifests under the wrong key, and an overlap that blew its budget.
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import pytest
 
 from cbcodesearch.config import Settings
@@ -122,9 +124,32 @@ class FakeStats:
         self.store.deltas.append((document_delta, df_delta))
 
 
+class FakeIndexManager:
+    """Records the DDL the pass asked for. The index lifecycle itself is tested against a
+    real query service in `test_store_indexes.py`; what belongs here is whether the pipeline
+    builds at all, and with which dimension."""
+
+    #: `(collection, dimension, chunk documents already written)`. The third element is the
+    #: P-INV-3 assertion: BHIVE trains on real data, so a build that saw an empty collection
+    #: is a build that will fail on a real one.
+    calls: ClassVar[list[tuple[str, int, int]]] = []
+
+    def __init__(self, store, collection, *, codebase_path=""):
+        self.store = store
+        self.collection = collection
+
+    async def ensure(self, *, dimension, timeout=None):
+        from cbcodesearch.store.indexes import ALL_INDEXES, BuildOutcome
+
+        FakeIndexManager.calls.append((self.collection, dimension, len(self.store.chunks())))
+        return BuildOutcome(created=ALL_INDEXES, built=ALL_INDEXES, duration_seconds=0.2)
+
+
 @pytest.fixture(autouse=True)
 def _fake_stats(monkeypatch):
     monkeypatch.setattr("cbcodesearch.pipeline.indexer.StatsStore", FakeStats)
+    monkeypatch.setattr("cbcodesearch.pipeline.indexer.IndexManager", FakeIndexManager)
+    FakeIndexManager.calls = []
 
 
 def write_corpus(root, files: dict[str, str]):
@@ -340,6 +365,44 @@ async def test_an_empty_corpus_is_not_an_error(tmp_path):
     assert not store.chunks()
 
 
+# -- the index build (step 5.1) --------------------------------------------------------------------
+
+
+async def test_the_indexes_are_built_after_the_documents_are_written(tmp_path):
+    """P-INV-3: BHIVE is IVF-based and trains its codebook on real vectors, so an index
+    created before the load has nothing to train on and the build errors."""
+    result, store, embedder = await run(tmp_path)
+
+    assert FakeIndexManager.calls == [(result.collection, embedder.info.dimension,
+                                       len(store.chunks()))]
+    assert FakeIndexManager.calls[0][2] > 0
+    assert result.indexes_built and "ix_dense" in result.summary()
+
+
+async def test_an_empty_corpus_builds_no_index(tmp_path):
+    """Nothing was written, so there is nothing to train on, and a failed build would turn
+    an empty directory into an error."""
+    (tmp_path / "empty").mkdir()
+    result, _, _ = await run(tmp_path, files={})
+
+    assert FakeIndexManager.calls == []
+    assert result.indexes_built == ()
+
+
+async def test_a_second_pass_still_ensures_the_indexes(tmp_path):
+    """Everything was already present, so the pass wrote nothing. But "wrote nothing" is also
+    what a first run against a collection someone else loaded looks like, and that one still
+    needs its indexes."""
+    root = write_corpus(tmp_path, _DEFAULT)
+    store = FakeStore()
+    await build_index(root, settings(), store=store, embedder=FakeEmbedder())
+    FakeIndexManager.calls = []
+
+    result = await build_index(root, settings(), store=store, embedder=FakeEmbedder())
+    assert result.already_present and result.stored == 0
+    assert len(FakeIndexManager.calls) == 1
+
+
 # -- progress ------------------------------------------------------------------------------------
 
 
@@ -352,6 +415,16 @@ async def test_progress_is_reported_and_ends_complete(tmp_path):
     final = seen[-1]
     assert final.stage == "done"
     assert final.files_done == final.files_total == result.files_scanned
+
+
+async def test_progress_says_it_is_building_indexes_before_it_says_done(tmp_path):
+    """The build is the one stage that can take minutes with no file counter moving, so
+    reporting it as still-indexing, or as already done, is the difference between a wait
+    and a hang."""
+    stages = []
+    await run(tmp_path, on_progress=lambda progress: stages.append(progress.stage))
+
+    assert stages[-2:] == ["building indexes", "done"]
 
 
 def test_an_eta_is_withheld_until_it_would_mean_something():
@@ -378,11 +451,13 @@ async def test_live_index_of_a_small_tree(tmp_path, monkeypatch):
     the pipeline said it produced.
     """
     from cbcodesearch.pipeline import indexer
+    from cbcodesearch.store.indexes import IndexManager as RealIndexManager
     from cbcodesearch.store.stats import StatsStore as RealStatsStore
 
-    # Undo the autouse fake: this test exists to exercise the real writes, and the fake
-    # silently turned it into a skip by failing on a real store.
+    # Undo the autouse fakes: this test exists to exercise the real writes, and the fake
+    # store silently turned it into a skip by failing on a real store.
     monkeypatch.setattr(indexer, "StatsStore", RealStatsStore)
+    monkeypatch.setattr(indexer, "IndexManager", RealIndexManager)
 
     from tests.conftest import live_settings
 
@@ -415,6 +490,10 @@ async def test_live_index_of_a_small_tree(tmp_path, monkeypatch):
         assert len(stored) == result.stored == result.chunks - result.oversized
         assert len(manifests) == result.files_scanned
         assert result.dimension > 0
+        # The pass leaves the collection searchable, not merely loaded (P-INV-3/4).
+        servable = await RealIndexManager(store, collection).servability(
+            dimension=result.dimension)
+        assert servable.fusable, servable.states
     finally:
         await store.drop_collection(collection)
         await store.close()
