@@ -167,6 +167,8 @@ class CouchbaseStore:
         self._bucket = None
         #: Collections whose existence we have confirmed. Positive answers only.
         self._known: set[str] = set()
+        #: Cached KV handles; the SDK builds a new one per call (see `collection`).
+        self._handles: dict[str, Any] = {}
 
     # -- lifecycle ---------------------------------------------------------------------
 
@@ -197,6 +199,7 @@ class CouchbaseStore:
     async def close(self) -> None:
         cluster, self._cluster, self._bucket = self._cluster, None, None
         self._known.clear()
+        self._handles.clear()
         if cluster is not None:
             close = getattr(cluster, "close", None)
             if close:
@@ -242,13 +245,24 @@ class CouchbaseStore:
             self._known.add(name)
         else:
             self._known.discard(name)
+            self._handles.pop(name, None)
         return exists
 
     async def collection(self, name: str):
-        """A KV handle, or `CollectionNotFound`; never a hang (P-INV-7)."""
+        """A KV handle, or `CollectionNotFound`; never a hang (P-INV-7).
+
+        The handle is cached. `bucket.scope(...).collection(...)` builds a new object every
+        call, so without this every operation in a batch allocated its own, and anything
+        holding a handle (a test double, a wrapper) would find the next call going
+        somewhere else.
+        """
         if not await self.collection_exists(name):
             raise CollectionNotFound(name, self.settings.scope, self.settings.bucket)
-        return self.bucket.scope(self.settings.scope).collection(name)
+        handle = self._handles.get(name)
+        if handle is None:
+            handle = self.bucket.scope(self.settings.scope).collection(name)
+            self._handles[name] = handle
+        return handle
 
     async def create_collection(self, name: str) -> bool:
         """Create it if absent. Returns True when this call created it.
@@ -304,6 +318,7 @@ class CouchbaseStore:
         from couchbase.exceptions import CollectionNotFoundException, ScopeNotFoundException
 
         self._known.discard(name)
+        self._handles.pop(name, None)
         try:
             await self.bucket.collections().drop_collection(self.settings.scope, name)
         except (CollectionNotFoundException, ScopeNotFoundException):

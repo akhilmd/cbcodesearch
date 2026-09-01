@@ -34,6 +34,18 @@ async def leased(store, temp_collection_name):
     return LeaseManager(store, temp_collection_name, ttl_seconds=4)
 
 
+async def wait_until_held(manager: LeaseManager, key: str, timeout: float,
+                          poll: float = 0.05) -> bool:
+    """Poll until the lease exists. The inverse of `wait_until_free`, for tests that need
+    to act *while* a lease is held."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if await manager.read(key) is not None:
+            return True
+        await asyncio.sleep(poll)
+    return False
+
+
 async def second_server(collection: str, ttl_seconds: int = 4):
     """A manager with its own connection and its own identity: a different server."""
     settings = live_settings()
@@ -135,7 +147,10 @@ async def test_heartbeat_publishes_progress_and_extends_the_ttl(leased):
     published = await leased.read(k.SYNC_LEASE_KEY)
     assert published.stage == "embedding"
     assert published.files_done == 40
-    assert published.heartbeat_at > published.started_at
+    # >=, not >: timestamps are millisecond-resolution and an immediate heartbeat lands in
+    # the same millisecond as the acquire. Nothing orders leases by these (that is what the
+    # CAS is for), so they only have to be non-decreasing.
+    assert published.heartbeat_at >= published.started_at
 
     await handle.release()
 
@@ -250,8 +265,10 @@ async def test_hold_releases_on_cancellation(leased):
             await asyncio.sleep(60)
 
     task = asyncio.create_task(work())
-    await asyncio.sleep(0.5)
-    assert await leased.read(k.SYNC_LEASE_KEY) is not None
+    # Wait for the lease to actually exist rather than sleeping a guessed interval: the
+    # first acquire pays a management round trip, and a fixed sleep raced it about one run
+    # in five.
+    assert await wait_until_held(leased, k.SYNC_LEASE_KEY, timeout=10)
 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -262,6 +279,7 @@ async def test_hold_releases_on_cancellation(leased):
 async def test_hold_heartbeats_in_the_background(leased):
     """Otherwise a sync longer than the TTL loses its lease while working perfectly."""
     async with leased.hold(heartbeat_seconds=1) as handle:
+        assert await wait_until_held(leased, k.SYNC_LEASE_KEY, timeout=10)
         first = (await leased.read(k.SYNC_LEASE_KEY)).heartbeat_at
         await asyncio.sleep(2.5)
         later = await leased.read(k.SYNC_LEASE_KEY)
