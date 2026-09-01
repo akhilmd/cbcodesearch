@@ -226,30 +226,36 @@ def test_the_async_sdk_really_has_no_multi_operations():
     assert "insert_multi" in dir(SyncCollection), "the sync client does have them"
 
 
-async def test_concurrency_is_what_makes_a_batch_a_batch(store, collection):
-    """The number that justifies KV_CONCURRENCY. A sequential loop is the alternative,
-    and at 130k chunks the difference is the whole indexing budget."""
+async def test_a_batch_stores_everything_at_any_concurrency(store, collection):
+    """Correctness across the concurrency dial; timings are informational only.
+
+    Not a performance assertion: `assert batched < sequential` failed in isolation because
+    the first timed run absorbs connection warm-up and the existence check (507 ms against
+    42 ms), and only passed after earlier tests warmed the path. Tuned numbers are in
+    `spikes/s12_kv_concurrency.py` (repeats, medians) and findings 2.5: inserts plateau
+    near 6k/s from concurrency 4; KV is not the bottleneck.
+    """
     documents = {}
     for i in range(200):
         key, document = chunk_doc("bench.go", f"body-{i}")
         documents[key] = document
 
-    started = time.monotonic()
-    result = await store.insert_many(collection, documents, concurrency=KV_CONCURRENCY)
-    batched = time.monotonic() - started
-    assert len(result.stored) == 200
-
+    await store.insert_many(collection, documents)  # warm the path
     await store.remove_many(collection, documents)
 
-    started = time.monotonic()
-    result = await store.insert_many(collection, documents, concurrency=1)
-    sequential = time.monotonic() - started
-    assert len(result.stored) == 200
+    timings = {}
+    for concurrency in (1, KV_CONCURRENCY):
+        started = time.monotonic()
+        result = await store.insert_many(collection, documents, concurrency=concurrency)
+        timings[concurrency] = time.monotonic() - started
 
-    print(f"\n200 inserts: concurrency={KV_CONCURRENCY} {batched * 1000:.0f}ms "
-          f"({200 / batched:.0f}/s) vs sequential {sequential * 1000:.0f}ms "
-          f"({200 / sequential:.0f}/s), {sequential / batched:.1f}x")
-    assert batched < sequential, "concurrency should help; if not, revisit KV_CONCURRENCY"
+        assert len(result.stored) == 200, "every document, whatever the concurrency"
+        assert result.ok
+        assert len(await store.scan_file_chunk_keys(collection, "bench.go")) == 200
+        await store.remove_many(collection, documents)
+
+    print("\n200 inserts: " + ", ".join(
+        f"concurrency={c} {t * 1000:.0f}ms ({200 / t:.0f}/s)" for c, t in timings.items()))
 
 
 async def test_a_failed_key_does_not_hide_behind_a_successful_batch(store, collection):

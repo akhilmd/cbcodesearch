@@ -97,6 +97,38 @@ async def test_two_writers_compose_rather_than_clobber(stats):
     assert final.df == {"shared": 20, "mine": 10, "theirs": 10}
 
 
+async def test_two_separate_processes_compose(stats):
+    """The Phase 2 gate's contention test, with real processes.
+
+    Two connections in one event loop share this process's existence cache, handle cache
+    and identity. Only separate processes prove the delta path depends on none of that,
+    which is the claim: the deployment is several MCP servers on one machine.
+    """
+    import sys
+    from pathlib import Path
+
+    worker = Path(__file__).resolve().parent / "stats_worker.py"
+    processes = [
+        await asyncio.create_subprocess_exec(
+            sys.executable, str(worker), stats.collection, "10", f"p{index}",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        for index in range(2)
+    ]
+    # and this process contends with both of them at the same time
+    mine = asyncio.gather(*[stats.apply_delta(1, {"shared": 1, "mine": 1}) for _ in range(10)])
+
+    try:
+        await mine
+    finally:
+        for process in processes:
+            _, errors = await asyncio.wait_for(process.communicate(), timeout=120)
+            assert process.returncode == 0, f"worker failed: {errors.decode()[-2000:]}"
+
+    final = await stats.read()
+    assert final.document_count == 30, "every delta from all three processes, exactly once"
+    assert final.df == {"shared": 30, "mine": 10, "p0": 10, "p1": 10}
+
+
 async def test_concurrent_creation_of_the_document_composes(stats):
     """The race at the *first* write is the awkward one: two writers both find nothing
     and both try to insert."""
