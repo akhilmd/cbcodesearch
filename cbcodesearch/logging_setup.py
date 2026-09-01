@@ -29,6 +29,11 @@ _protocol_stdout: TextIO | None = None
 
 _LEVELS = {"debug", "info", "warning", "error", "critical"}
 
+#: Libraries that log a line per HTTP request or connection at INFO. At our INFO they
+#: bury our output; at our DEBUG they are exactly what you want, so raise their floor
+#: rather than silencing them.
+_NOISY = ("httpx", "httpcore", "urllib3")
+
 
 class _StderrProxy:
     """Stand-in for `sys.stdout` that forwards everything to the real stderr.
@@ -107,10 +112,16 @@ def install(*, guard_stdout: bool = False, force: bool = False) -> None:
     # routing it through logging keeps one destination and one format.
     logging.captureWarnings(True)
     warnings.simplefilter("default")
+    _quiet_noisy_libraries(root.level)
 
     _installed = True
     if guard_stdout:
         _guard()
+
+
+def _quiet_noisy_libraries(our_level: int) -> None:
+    for name in _NOISY:
+        logging.getLogger(name).setLevel(max(logging.WARNING, our_level))
 
 
 def set_level(level: str | int) -> None:
@@ -123,6 +134,7 @@ def set_level(level: str | int) -> None:
     if isinstance(level, str):
         level = getattr(logging, level.strip().upper(), logging.INFO)
     logging.getLogger().setLevel(level)
+    _quiet_noisy_libraries(level)
 
 
 def _guard() -> None:

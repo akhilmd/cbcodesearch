@@ -42,9 +42,9 @@ def test_no_arguments_defaults_to_serve():
 
 
 def test_unimplemented_commands_say_which_step_implements_them():
-    proc = run_cli("doctor")
+    proc = run_cli("index", "/tmp")
     assert proc.returncode == 2
-    assert "not implemented yet (lands in step 1.4)" in proc.stderr
+    assert "not implemented yet (lands in step 4.4)" in proc.stderr
 
 
 def test_every_documented_command_parses():

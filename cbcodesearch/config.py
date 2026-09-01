@@ -21,7 +21,7 @@ import json
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, computed_field, field_validator, model_validator
+from pydantic import Field, ValidationError, computed_field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # --------------------------------------------------------------------------------------
@@ -249,6 +249,10 @@ def describe_mismatch(mine: dict[str, Any], recorded: dict[str, Any]) -> str:
         "Either point this server at the recorded configuration, or re-index with "
         "force=true to rebuild the collection under the new one."
     )
+
+
+#: Re-exported so callers can catch a bad configuration without importing pydantic.
+ValidationError_ = ValidationError
 
 
 def load_settings(**overrides: Any) -> Settings:

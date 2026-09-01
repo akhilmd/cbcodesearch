@@ -15,7 +15,6 @@ import sys
 from . import __version__, logging_setup
 
 _NOT_YET = {
-    "doctor": "1.4",
     "index": "4.4",
     "search": "5.x",
     "status": "1.3",
@@ -76,6 +75,20 @@ def main(argv: list[str] | None = None) -> int:
 
         serve()
         return 0
+
+    if command == "doctor":
+        from .config import ValidationError_, load_settings
+        from .doctor import main as doctor_main
+
+        try:
+            settings = load_settings()
+        except ValidationError_ as exc:
+            # doctor's whole contract is one actionable line, and a bad env var is
+            # exactly what it is asked about.
+            print(f"cbcodesearch doctor: configuration is invalid.\n{exc}", file=sys.stderr)
+            return 1
+        logging_setup.set_level(settings.log_level)
+        return doctor_main(settings)
 
     step = _NOT_YET.get(command)
     print(
