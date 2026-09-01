@@ -19,6 +19,7 @@ import pytest
 from cbcodesearch.config import Settings
 from cbcodesearch.doctor import (
     Report,
+    env_file_keys,
     parse_version,
     registration_line,
     render,
@@ -208,7 +209,8 @@ def test_registration_line_carries_configured_values_but_never_the_password():
     line = registration_line(settings(
         connection_string="couchbase://prod:12000",
         username="svc", password="hunter2",
-        management_url="http://prod:8091", ollama_model="nomic-embed-text"))
+        management_url="http://prod:8091", ollama_model="nomic-embed-text"),
+        from_env_file=set())  # hermetic: never read the developer's ~/.cbcodesearch/.env
     assert line.startswith("claude mcp add cbcodesearch ")
     assert " -- " in line
     assert "COUCHBASE_CONNECTION_STRING=couchbase://prod:12000" in line
@@ -221,7 +223,7 @@ def test_registration_line_carries_configured_values_but_never_the_password():
 def test_registration_line_omits_defaults():
     """A line full of values that are already the defaults is noise to read and to keep
     in sync."""
-    line = registration_line(settings(username="", password=""))
+    line = registration_line(settings(username="", password=""), from_env_file=set())
     command = " ".join(server_command())
     assert line == f"claude mcp add cbcodesearch -- {command} serve"
 
@@ -230,7 +232,7 @@ def test_registration_line_is_built_from_field_defaults_not_the_environment(monk
     """Regression: comparing against `Settings()` compares against the *live* env, so
     every configured value looks like a default and drops out of the line."""
     monkeypatch.setenv("COUCHBASE_BUCKET", "prod-bucket")
-    line = registration_line(Settings(_env_file=None, password=""))
+    line = registration_line(Settings(_env_file=None, password=""), from_env_file=set())
     assert "COUCHBASE_BUCKET=prod-bucket" in line
 
 
@@ -244,12 +246,52 @@ def test_server_command_is_launchable_from_anywhere():
         assert Path(binary).exists()
     # the whole command must not be quoted as a single token (that would name a file
     # that does not exist); each token is quoted on its own
-    line = registration_line(settings(username="", password=""))
+    line = registration_line(settings(username="", password=""), from_env_file=set())
     assert "'" not in line.split(" -- ", 1)[1] or " " not in tokens[0]
 
 
+def test_settings_already_in_the_env_file_are_not_repeated_on_the_command_line():
+    """The server inherits HOME and reads the same ~/.cbcodesearch/.env, so repeating those
+    values would put one setting in two places, which is how they drift apart."""
+    configured = settings(management_url="http://localhost:9000", username="Administrator",
+                          password="asdasd")
+    supplied = {"COUCHBASE_MANAGEMENT_URL", "COUCHBASE_USERNAME", "COUCHBASE_PASSWORD"}
+
+    without = registration_line(configured, from_env_file=set())
+    assert "COUCHBASE_MANAGEMENT_URL" in without and "<your password>" in without
+
+    with_file = registration_line(configured, from_env_file=supplied)
+    assert "--env" not in with_file
+    assert "<your password>" not in with_file
+
+
+def test_env_file_keys_parses_comments_and_blanks(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# a comment\n"
+        "\n"
+        "COUCHBASE_BUCKET=cbcodesearch\n"
+        "  couchbase_username = Administrator \n"
+        "MALFORMED\n"
+    )
+    assert env_file_keys(env_file) == {"COUCHBASE_BUCKET", "COUCHBASE_USERNAME"}
+
+
+def test_env_file_keys_survives_a_missing_file(tmp_path):
+    assert env_file_keys(tmp_path / "nope.env") == set()
+
+
+async def test_configuration_remedies_say_where_configuration_lives():
+    """Observed at the 1.5 gate: `doctor` was red in the shell while the MCP server was
+    healthy, because `claude mcp add --env` gave the server settings the shell lacked.
+    A remedy that blames configuration has to say where configuration comes from."""
+    _, checks = await check_map(Boom(httpx.ConnectError("refused")))
+    assert ".cbcodesearch/.env" in checks["Couchbase reachable"].remedy
+
+
 def test_shell_metacharacters_are_quoted():
-    line = registration_line(settings(bucket="my bucket; rm -rf /", password=""))
+    line = registration_line(settings(bucket="my bucket; rm -rf /", password=""),
+                             from_env_file=set())
     assert "'my bucket; rm -rf /'" in line
 
 

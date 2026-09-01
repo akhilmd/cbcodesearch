@@ -23,7 +23,7 @@ from typing import Any, Literal
 
 import httpx
 
-from .config import Settings, load_settings
+from .config import DEFAULT_ENV_FILE, Settings, load_settings
 
 log = logging.getLogger(__name__)
 
@@ -87,9 +87,14 @@ def _unreachable(url: str, exc: Exception, service: str, hint: str) -> str:
     return f"{url} did not speak HTTP ({type(exc).__name__}). {hint}"
 
 
-_COUCHBASE_HINT = ("Start Couchbase, or check COUCHBASE_MANAGEMENT_URL; a cluster_run node "
-                   "serves management on :9000, not :8091")
-_OLLAMA_HINT = "Start it with `ollama serve`, or check OLLAMA_HOST"
+#: Every remedy that blames configuration must say *where configuration lives*. Settings
+#: come from the process environment or `~/.cbcodesearch/.env`, and a server registered with
+#: `claude mcp add --env` has settings the shell does not, so `doctor` can be red on the
+#: command line while the MCP server is healthy. Observed at the 1.5 gate.
+_WHERE = f"Settings come from the environment or {DEFAULT_ENV_FILE}"
+_COUCHBASE_HINT = ("Start Couchbase, or set COUCHBASE_MANAGEMENT_URL; a cluster_run node "
+                   f"serves management on :9000, not :8091. {_WHERE}")
+_OLLAMA_HINT = f"Start it with `ollama serve`, or set OLLAMA_HOST. {_WHERE}"
 
 
 async def _query(client: httpx.AsyncClient, url: str, statement: str) -> dict[str, Any]:
@@ -277,8 +282,29 @@ async def check_ollama(settings: Settings, client: httpx.AsyncClient) -> list[Ch
     return checks
 
 
-def registration_line(settings: Settings) -> str:
-    """The copy-pasteable `claude mcp add`, carrying only non-default settings.
+def env_file_keys(path: Path | None = None) -> set[str]:
+    """Which settings `~/.cbcodesearch/.env` already supplies.
+
+    The server process inherits `HOME`, so it reads the same file. Anything in there
+    need not be repeated on the command line; repeating it puts one setting in two
+    places, which is how they drift apart.
+    """
+    path = path or DEFAULT_ENV_FILE
+    try:
+        text = path.read_text()
+    except OSError:
+        return set()
+    keys = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            keys.add(line.split("=", 1)[0].strip().upper())
+    return keys
+
+
+def registration_line(settings: Settings, from_env_file: set[str] | None = None) -> str:
+    """The copy-pasteable `claude mcp add`, carrying only what the server cannot get for
+    itself.
 
     The password is deliberately *not* echoed: this line is made to be pasted into a
     shell, a README or a ticket.
@@ -287,6 +313,7 @@ def registration_line(settings: Settings) -> str:
     # environment, so every configured value would equal its "default" and the line
     # would omit exactly the settings that need carrying over.
     defaults = {name: f.default for name, f in Settings.model_fields.items()}
+    supplied = env_file_keys() if from_env_file is None else from_env_file
     env: list[str] = []
     for name, alias in (
         ("connection_string", "COUCHBASE_CONNECTION_STRING"),
@@ -298,9 +325,9 @@ def registration_line(settings: Settings) -> str:
         ("ollama_model", "OLLAMA_MODEL"),
     ):
         value = getattr(settings, name)
-        if value and value != defaults[name]:
+        if value and value != defaults[name] and alias not in supplied:
             env.append(f"--env {alias}={shlex.quote(str(value))}")
-    if settings.password:
+    if settings.password and "COUCHBASE_PASSWORD" not in supplied:
         env.append("--env COUCHBASE_PASSWORD=<your password>")
     # quote per token: quoting the whole command would make `python -m cbcodesearch` one
     # (nonexistent) filename
@@ -367,6 +394,9 @@ def render(report: Report) -> str:
         if "<your password>" in report.register_line:
             lines.append("")
             lines.append("  (fill in the password; it is not echoed here on purpose)")
+        elif "--env" not in report.register_line and DEFAULT_ENV_FILE.exists():
+            lines.append("")
+            lines.append(f"  (settings come from {DEFAULT_ENV_FILE}, which the server reads too)")
     lines.append("")
     return "\n".join(lines)
 
