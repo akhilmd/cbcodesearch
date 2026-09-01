@@ -63,6 +63,7 @@ CHUNK_PREFIX = "c::"
 META_KEY = "__meta__"
 STATS_KEY = "__stats__"
 SYNC_KEY = "__sync__"
+SYNC_TREE_PREFIX = "__sync:tree:"
 SYNC_LEASE_KEY = "__lease:sync__"
 DDL_LEASE_KEY = "__lease:ddl__"
 
@@ -205,6 +206,15 @@ def chunk_key_prefix(relative: str, *, hex_len: int = HASH_HEX) -> str:
     about the width of `ph16`: two files sharing a prefix share their scan results.
     """
     return f"{CHUNK_PREFIX}{path_hash(relative, hex_len=hex_len)}::"
+
+
+def sync_tree_key(directory: str) -> str:
+    """Where an oversized directory node of the Merkle tree spills to (§4.6, R7).
+
+    Keyed by a hash of the directory path, not the path itself: a path can exceed the key
+    length limit and can contain characters a key is better off without.
+    """
+    return f"{SYNC_TREE_PREFIX}{_digest(nfc(directory).encode('utf-8'))}__"
 
 
 def is_system_key(key: str) -> bool:
