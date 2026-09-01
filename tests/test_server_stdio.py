@@ -83,14 +83,27 @@ async def test_a_call_is_answered_and_fails_honestly(tmp_path):
     """Not-implemented must be an error, not an empty result: an agent told 'no matches'
     would conclude the code does not exist and act on that."""
     async with serve_session(tmp_path) as (client, _, _):
-        result = await client.call_tool("index", {})
+        result = await client.call_tool("status", {})
 
         # A ToolError comes back as a RESULT flagged is_error, not a protocol error, so
         # the agent sees the text and can relay it. That is what we want.
         assert result.is_error is True
         message = result.content[0].text
         assert "not implemented yet" in message
-        assert "4.4" in message  # names the step, so the failure is diagnosable
+        assert "2.x" in message  # names the step, so the failure is diagnosable
+
+
+async def test_index_with_no_roots_and_no_codebase_says_what_to_do(tmp_path):
+    """The session's client advertises no workspace roots and CBCODESEARCH_ROOTS is unset, so
+    there is genuinely nothing to index. That must name both remedies rather than
+    reporting a cheerful no-op over an index nobody is keeping current (P15)."""
+    async with serve_session(tmp_path) as (client, _, _):
+        result = await client.call_tool("index", {})
+
+        assert result.is_error is True
+        message = result.content[0].text
+        assert "nothing to index" in message
+        assert "CBCODESEARCH_ROOTS" in message
 
 
 async def test_search_against_an_unreachable_stack_names_the_remedy(tmp_path):

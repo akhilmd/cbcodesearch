@@ -179,6 +179,16 @@ async def test_a_missing_meta_is_not_indexed_rather_than_not_found(store, temp_c
     assert "index" in str(excinfo.value)
 
 
+async def test_an_absent_collection_is_not_indexed_so_a_first_index_can_run(store):
+    """The gate is how `index` decides between syncing and building, and it decides by
+    catching `NotIndexed`. A collection that does not exist yet is exactly the first-index
+    case, so it must report as not indexed rather than as `CollectionNotFound`, which no
+    caller catches. The fakes raise `NotIndexed` directly, so only a live store proves it.
+    """
+    with pytest.raises(NotIndexed):
+        await store.require_compatible_meta("code_never_created", "/repo/plasma")
+
+
 # -- schema version (§8.10) ------------------------------------------------------------
 
 

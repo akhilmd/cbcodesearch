@@ -36,17 +36,17 @@ def index_main(codebases: list[str], settings, *, rebuild: bool = False,
     minutes to hours (measured ~7 min for plasma, ~2 h for a monorepo subset), so silence
     is not an option: a user cannot tell a working build from a wedged one (§7.2).
 
-    Codebases run in order: embedding dominates the cost, and two roots at once against
-    one Ollama would only queue behind each other while doubling the memory the model
-    needs (§6). The store and the embedder are shared across them, so four checkouts cost
-    one connection and one model probe rather than four.
+    Codebases run in order on purpose: embedding dominates the cost, and two roots at
+    once against one Ollama only queue behind each other while doubling the memory the
+    model needs (§6). Syncs go through the same `Coordinator` the MCP server uses, so a
+    terminal and three editor windows share one sync lease (§6.2).
     """
     import asyncio
 
     from .embed.ollama import EmbeddingError, OllamaEmbedder
     from .pipeline.indexer import IndexProgress, build_index
-    from .pipeline.sync import sync_codebase
-    from .store.couchbase import CouchbaseStore, NotIndexed, StoreError
+    from .pipeline.scheduler import Coordinator, SyncReport, sync_all
+    from .store.couchbase import CouchbaseStore, StoreError
 
     interactive = sys.stderr.isatty()
 
@@ -72,22 +72,20 @@ def index_main(codebases: list[str], settings, *, rebuild: bool = False,
     async def run():
         store, embedder = CouchbaseStore(settings), OllamaEmbedder(settings)
 
+        async def clients():
+            await embedder.open()
+            return store, embedder
+
         # `open` is inside the try: a failed connect must still close the store, or the
         # SDK's callbacks fire after the loop has exited and print a traceback over the
         # one-line error.
         try:
             await store.open()
-            synced, built = [], []
-            for path in codebases:
-                if not rebuild:
-                    try:
-                        synced.append((path, await sync_codebase(
-                            path, settings, rehash=rehash, store=store,
-                            embedder=embedder, on_progress=show)))
-                        continue
-                    except NotIndexed:
-                        # Never indexed, so this is its first build, not an error.
-                        pass
+            coordinator = Coordinator(settings, clients=clients)
+            synced = SyncReport(unindexed=list(codebases)) if rebuild else await sync_all(
+                coordinator, codebases, rehash=rehash, on_progress=show)
+            built = []
+            for path in synced.unindexed:
                 await embedder.open()
                 built.append(await build_index(path, settings, rebuild=rebuild,
                                                store=store, embedder=embedder,
@@ -113,9 +111,9 @@ def index_main(codebases: list[str], settings, *, rebuild: bool = False,
 
     if interactive:
         print("\r\033[K", end="", file=sys.stderr)
-    for path, result in synced:
-        print(f"{path}: {result.summary()}")
-        _print_failures(result.failures)
+    for run_ in synced.runs:
+        print(run_.summary())
+        _print_failures(run_.result.failures if run_.result is not None else [])
     for result in built:
         print(f"indexed {result.codebase_path}")
         print(f"  {result.summary()}")

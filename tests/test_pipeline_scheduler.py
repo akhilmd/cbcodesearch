@@ -1,0 +1,540 @@
+"""The root list, the coalescer and the cadence (spec §6.2, §6.3, P15, step 6.4).
+
+Not "does the loop sleep" but the three decisions the module makes:
+
+- **which** codebases this server is responsible for, in particular that a folder removed
+  from the workspace stops being synced (a union would keep every folder ever opened);
+- **who** may run a sync: the in-process job and the cluster-wide lease, neither of which
+  may turn "someone else is doing it" into an error;
+- **when**: jitter that actually spreads, and a backoff that actually backs off.
+
+The lease is faked rather than mocked away: the interesting behaviour is what the
+Coordinator does when acquiring it *fails*, and that only shows up if something can fail.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import ClassVar
+
+import pytest
+
+from cbcodesearch.config import Settings
+from cbcodesearch.pipeline.scheduler import (
+    BASE_BACKOFF_SECONDS,
+    MAX_BACKOFF_SECONDS,
+    Coordinator,
+    RootList,
+    Run,
+    Scheduler,
+    path_of,
+    sync_all,
+)
+from cbcodesearch.pipeline.sync import SyncResult
+from cbcodesearch.store.couchbase import NotIndexed, StoreError
+from cbcodesearch.store.lease import LeaseHeld
+from cbcodesearch.store.schema import Lease
+
+
+def settings(**overrides) -> Settings:
+    base = {"connection_string": "couchbase://localhost", "sync_interval_seconds": 300,
+            "sync_jitter": 0.2}
+    return Settings(**{**base, **overrides})
+
+
+# -- the root list (P15) -------------------------------------------------------------------
+
+
+def test_a_file_uri_becomes_a_path():
+    assert path_of("file:///Users/x/repo") == __import__("pathlib").Path("/Users/x/repo")
+
+
+def test_a_percent_encoded_uri_is_decoded():
+    """Clients encode spaces; a root called "my repo" must not be dropped or mangled."""
+    assert str(path_of("file:///Users/x/my%20repo")) == "/Users/x/my repo"
+
+
+def test_a_non_file_uri_is_dropped_rather_than_guessed_at():
+    """The protocol allows other schemes. A root this server cannot scan is not a root.
+
+    `vscode-vfs:` is the one that matters and the one a host-based check alone would
+    miss: it carries no host, so its path looks exactly like a local absolute path, and
+    treating it as one would have this server scanning `/repo` on the wrong machine."""
+    assert path_of("https://example.com/repo") is None
+    assert path_of("file://otherhost/repo") is None
+    assert path_of("vscode-vfs:///repo") is None
+
+
+def test_the_env_fallback_is_used_until_the_client_speaks(tmp_path):
+    roots = RootList(settings(roots_raw=str(tmp_path)))
+    assert roots.current() == (tmp_path.resolve(),)
+    assert roots.source == "CBCODESEARCH_ROOTS"
+
+
+def test_the_client_roots_replace_the_env_fallback(tmp_path):
+    """Not a union: a client that advertises roots is authoritative about the workspace,
+    and CBCODESEARCH_ROOTS is what you set when it does not."""
+    other = tmp_path / "other"
+    other.mkdir()
+    roots = RootList(settings(roots_raw=str(tmp_path)))
+    roots.from_client([other.as_uri()])
+
+    assert roots.current() == (other.resolve(),)
+    assert roots.source == "the MCP client's workspace roots"
+
+
+def test_a_folder_removed_from_the_workspace_stops_being_synced(tmp_path):
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir(), second.mkdir()
+    roots = RootList(settings())
+    roots.from_client([first.as_uri(), second.as_uri()])
+
+    changed = roots.from_client([first.as_uri()])
+
+    assert changed and roots.current() == (first.resolve(),)
+
+
+def test_an_unchanged_roots_list_reports_no_change(tmp_path):
+    """The scheduler is woken on a change; a client that re-sends the same list on every
+    tool call must not wake it every time."""
+    roots = RootList(settings())
+    roots.from_client([tmp_path.as_uri()])
+    assert roots.from_client([tmp_path.as_uri()]) is False
+
+
+def test_the_first_answer_from_a_client_is_a_change_even_when_it_is_empty(tmp_path):
+    """An empty list from a capable client means 'no folders open', which is different
+    from 'no capability', and it has to displace the env fallback."""
+    roots = RootList(settings(roots_raw=str(tmp_path)))
+    assert roots.from_client([]) is True
+    assert roots.current() == ()
+
+
+def test_an_explicitly_indexed_path_joins_the_list(tmp_path):
+    """P15: someone asked for that one by name, so it is synced even though the client
+    does not have it open."""
+    other = tmp_path / "other"
+    other.mkdir()
+    roots = RootList(settings())
+    roots.from_client([tmp_path.as_uri()])
+    roots.remember(other)
+
+    assert set(roots.current()) == {tmp_path.resolve(), other.resolve()}
+    roots.from_client([])
+    assert roots.current() == (other.resolve(),), "an explicit path survives a roots change"
+
+
+def test_the_same_path_is_not_listed_twice(tmp_path):
+    roots = RootList(settings())
+    roots.from_client([tmp_path.as_uri(), tmp_path.as_uri()])
+    roots.remember(tmp_path)
+    assert roots.current() == (tmp_path.resolve(),)
+
+
+def test_an_empty_list_describes_both_remedies():
+    assert "CBCODESEARCH_ROOTS" in RootList(settings()).describe()
+
+
+# -- the coordinator: one run per codebase -------------------------------------------------
+
+
+class FakeLeaseManager:
+    """Records acquisitions. `held_by` makes the next acquire lose the race."""
+
+    held_by: Lease | None = None
+    acquired: ClassVar[list[str]] = []
+    released: ClassVar[list[str]] = []
+
+    def __init__(self, store, collection, ttl_seconds=600):
+        self.collection = collection
+
+    #: The last lease document a run held, so a test can read what the heartbeat would
+    #: have published to every other server (§6.2).
+    published: Lease | None = None
+
+    def hold(self, key="__lease:sync__", *, stage="starting", files_total=0,
+             heartbeat_seconds=30):
+        manager = self
+
+        class Held:
+            async def __aenter__(self):
+                if FakeLeaseManager.held_by is not None:
+                    raise LeaseHeld(key, FakeLeaseManager.held_by)
+                FakeLeaseManager.acquired.append(manager.collection)
+                self.lease = Lease(holder="me", stage=stage)
+                FakeLeaseManager.published = self.lease
+                return self
+
+            async def __aexit__(self, *exc):
+                FakeLeaseManager.released.append(manager.collection)
+                return False
+
+        return Held()
+
+
+@pytest.fixture(autouse=True)
+def _fake_lease(monkeypatch):
+    monkeypatch.setattr("cbcodesearch.pipeline.scheduler.LeaseManager", FakeLeaseManager)
+    FakeLeaseManager.held_by = None
+    FakeLeaseManager.acquired = []
+    FakeLeaseManager.released = []
+    FakeLeaseManager.published = None
+
+
+def coordinator(sync, **kwargs) -> Coordinator:
+    async def clients():
+        return object(), object()
+
+    return Coordinator(settings(**kwargs), clients=clients, sync=sync)
+
+
+def syncer(*, delay: float = 0.0, raises: Exception | None = None, calls: list | None = None):
+    async def run(path, config, *, rehash=False, store=None, embedder=None,
+                  on_progress=None):
+        if calls is not None:
+            calls.append((str(path), rehash))
+        if on_progress is not None:
+            from cbcodesearch.pipeline.indexer import IndexProgress
+            on_progress(IndexProgress(stage="reconciling", files_done=3, files_total=9))
+        if delay:
+            await asyncio.sleep(delay)
+        if raises is not None:
+            raise raises
+        return SyncResult(codebase_path=str(path), collection="code_x")
+
+    return run
+
+
+async def test_a_sync_runs_and_reports_its_result(tmp_path):
+    calls = []
+    run = await coordinator(syncer(calls=calls)).sync(tmp_path)
+
+    assert run.ran and run.result.codebase_path == str(tmp_path.resolve())
+    assert calls == [(str(tmp_path.resolve()), False)]
+    assert FakeLeaseManager.acquired and FakeLeaseManager.released
+
+
+async def test_a_second_request_for_a_running_codebase_joins_it_immediately(tmp_path):
+    """§6.3: a timer tick during a manual sync is a no-op, not a second pass, and it
+    answers in milliseconds rather than waiting out the run it joined."""
+    calls = []
+    coord = coordinator(syncer(delay=0.2, calls=calls))
+
+    first = asyncio.ensure_future(coord.sync(tmp_path))
+    await asyncio.sleep(0.05)
+    second = await coord.sync(tmp_path)
+
+    assert second.joined and not second.ran
+    assert second.duration_seconds < 0.1, "the second caller waited for the first"
+    assert (await first).ran
+    assert len(calls) == 1, "the codebase was synced twice"
+
+
+async def test_the_joined_caller_is_told_how_far_along_the_run_is(tmp_path):
+    coord = coordinator(syncer(delay=0.2))
+    first = asyncio.ensure_future(coord.sync(tmp_path))
+    await asyncio.sleep(0.05)
+
+    second = await coord.sync(tmp_path)
+
+    assert second.progress is not None
+    assert "3/9 files" in second.summary()
+    assert "already running in this server" in second.summary()
+    await first
+
+
+async def test_two_different_codebases_do_not_block_each_other(tmp_path):
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir(), second.mkdir()
+    calls = []
+    coord = coordinator(syncer(calls=calls))
+
+    await asyncio.gather(coord.sync(first), coord.sync(second))
+
+    assert len(calls) == 2
+
+
+async def test_a_finished_run_frees_the_codebase_for_the_next_one(tmp_path):
+    calls = []
+    coord = coordinator(syncer(calls=calls))
+    await coord.sync(tmp_path)
+    await coord.sync(tmp_path)
+    assert len(calls) == 2
+
+
+async def test_finished_runs_are_forgotten_rather_than_accumulated(tmp_path):
+    """A server lives for weeks and a multi-root workspace ticks every five minutes:
+    bookkeeping that is only ever added to is a leak, even when it happens to stay
+    correct because finished tasks are also checked for `done()`."""
+    coord = coordinator(syncer())
+    for name in ("a", "b", "c"):
+        (tmp_path / name).mkdir()
+        await coord.sync(tmp_path / name)
+
+    assert coord._running == {}
+    assert coord._progress == {}
+
+
+async def test_progress_is_published_into_the_lease_for_other_servers_to_read(tmp_path):
+    """§6.2: the heartbeat carries progress, so a server that *skips* this sync can say
+    "312/1204 files on host X" rather than pretending nothing is happening. Without this
+    the lease is only mutual exclusion, and every skipping server goes silent."""
+    await coordinator(syncer()).sync(tmp_path)
+
+    lease = FakeLeaseManager.published
+    assert lease is not None
+    assert (lease.stage, lease.files_done, lease.files_total) == ("reconciling", 3, 9)
+
+
+async def test_another_process_holding_the_lease_is_reported_not_raised(tmp_path):
+    """The whole point of §6.2: a server that skips says who is doing the work and how
+    far along, rather than pretending nothing is happening or failing."""
+    FakeLeaseManager.held_by = Lease(holder="123@other", host="laptop", pid=123,
+                                     stage="reconciling", files_done=312,
+                                     files_total=1204)
+    calls = []
+
+    run = await coordinator(syncer(calls=calls)).sync(tmp_path)
+
+    assert not run.ran and run.holder is not None
+    assert calls == [], "we synced anyway while another server held the lease"
+    assert "already running on laptop" in run.summary()
+    assert "312/1204 files" in run.summary()
+
+
+async def test_a_real_failure_still_propagates(tmp_path):
+    """'Someone else is doing it' is an outcome; an unreachable cluster is not, and a
+    caller has to be able to tell them apart."""
+    with pytest.raises(StoreError):
+        await coordinator(syncer(raises=StoreError("cluster down"))).sync(tmp_path)
+
+
+async def test_a_failed_run_does_not_wedge_the_codebase(tmp_path):
+    coord = coordinator(syncer(raises=StoreError("transient")))
+    with pytest.raises(StoreError):
+        await coord.sync(tmp_path)
+
+    assert coord.in_flight(tmp_path) is None
+    with pytest.raises(StoreError):
+        await coord.sync(tmp_path)
+
+
+# -- sync over several roots ---------------------------------------------------------------
+
+
+async def test_refresh_covers_every_root_in_order(tmp_path):
+    roots = []
+    for name in ("a", "b", "c"):
+        (tmp_path / name).mkdir()
+        roots.append(tmp_path / name)
+    calls = []
+
+    report = await sync_all(coordinator(syncer(calls=calls)), roots)
+
+    assert [path for path, _ in calls] == [str(r.resolve()) for r in roots]
+    assert len(report.runs) == 3
+
+
+async def test_one_unindexed_root_does_not_hide_the_others(tmp_path):
+    """A multi-root workspace where one folder was never indexed must still sync the
+    rest, and say which one needs attention."""
+    good, bad = tmp_path / "good", tmp_path / "bad"
+    good.mkdir(), bad.mkdir()
+
+    async def run(path, config, **kwargs):
+        if str(path) == str(bad.resolve()):
+            raise NotIndexed(str(path))
+        return SyncResult(codebase_path=str(path), collection="code_x")
+
+    report = await sync_all(coordinator(run), [bad, good])
+
+    assert len(report.runs) == 1
+    assert report.unindexed == [str(bad)]
+    assert "not indexed yet" in report.text()
+
+
+async def test_rehash_reaches_the_sync(tmp_path):
+    calls = []
+    await sync_all(coordinator(syncer(calls=calls)), [tmp_path], rehash=True)
+    assert calls == [(str(tmp_path.resolve()), True)]
+
+
+async def test_refreshing_nothing_says_so_rather_than_returning_an_empty_string():
+    assert (await sync_all(coordinator(syncer()), [])).text() == "nothing to sync"
+
+
+# -- the cadence ---------------------------------------------------------------------------
+
+
+def scheduler(roots: RootList, sync=None, **kwargs) -> Scheduler:
+    coord = coordinator(sync or syncer(), **kwargs)
+    return Scheduler(coord, roots, settings(**kwargs))
+
+
+def test_the_delay_is_the_interval_with_jitter_around_it(tmp_path):
+    sched = scheduler(RootList(settings()), sync_interval_seconds=300, sync_jitter=0.2)
+    delays = {round(sched.delay(), 3) for _ in range(50)}
+
+    assert len(delays) > 40, "the jitter is not actually random"
+    assert all(240 <= d <= 360 for d in delays)
+
+
+def test_zero_jitter_is_exactly_the_interval():
+    sched = scheduler(RootList(settings()), sync_interval_seconds=120, sync_jitter=0.0)
+    assert sched.delay() == 120.0
+
+
+def test_a_zero_interval_disables_the_timer_entirely():
+    """For anyone who wants sync only when they ask for it."""
+    assert scheduler(RootList(settings()), sync_interval_seconds=0).enabled is False
+
+
+async def test_a_disabled_scheduler_starts_no_task():
+    sched = scheduler(RootList(settings()), sync_interval_seconds=0)
+    await sched.start()
+    assert sched._task is None
+    await sched.stop()
+
+
+def test_failures_back_off_by_doubling_and_stop_at_the_cap():
+    sched = scheduler(RootList(settings()), sync_jitter=0.0)
+    seen = []
+    for failures in range(1, 12):
+        sched.failures = failures
+        seen.append(sched.delay())
+
+    assert seen[0] == BASE_BACKOFF_SECONDS
+    assert seen[1] == BASE_BACKOFF_SECONDS * 2
+    assert seen == sorted(seen)
+    assert seen[-1] == MAX_BACKOFF_SECONDS
+
+
+async def test_a_tick_syncs_every_root(tmp_path):
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+    roots = RootList(settings())
+    roots.from_client([(tmp_path / "a").as_uri(), (tmp_path / "b").as_uri()])
+    calls = []
+    sched = scheduler(roots, syncer(calls=calls))
+
+    runs = await sched.tick()
+
+    assert len(runs) == 2 and len(calls) == 2
+    assert sched.failures == 0
+
+
+async def test_a_tick_with_no_roots_touches_nothing(tmp_path):
+    """The default install: no workspace roots and no CBCODESEARCH_ROOTS. The tick must not
+    connect to anything, or a server launched against a broken stack fails on a timer."""
+    called = False
+
+    async def clients():
+        nonlocal called
+        called = True
+        return object(), object()
+
+    coord = Coordinator(settings(), clients=clients, sync=syncer())
+    sched = Scheduler(coord, RootList(settings()), settings())
+
+    assert await sched.tick() == []
+    assert not called
+
+
+async def test_a_tick_with_nothing_to_do_does_not_count_as_a_success():
+    """A scheduler already backing off from a dead cluster must not have its backoff
+    reset by a tick that did no work: that turns one outage into a retry every 300s."""
+    sched = scheduler(RootList(settings()))
+    sched.failures = 3
+
+    await sched.tick()
+
+    assert sched.failures == 3
+
+
+async def test_a_failing_root_backs_the_scheduler_off_without_killing_it(tmp_path):
+    """A scheduler that dies on a transient error stops syncing for the life of the
+    process, and nobody finds out until a search comes back stale."""
+    roots = RootList(settings())
+    roots.from_client([tmp_path.as_uri()])
+    sched = scheduler(roots, syncer(raises=StoreError("cluster down")),
+                      sync_jitter=0.0)
+
+    await sched.tick()
+    assert sched.failures == 1
+    await sched.tick()
+    assert sched.failures == 2
+    assert sched.delay() == BASE_BACKOFF_SECONDS * 2
+
+
+async def test_an_unexpected_error_is_survived_too(tmp_path):
+    roots = RootList(settings())
+    roots.from_client([tmp_path.as_uri()])
+    sched = scheduler(roots, syncer(raises=ValueError("something new")))
+
+    await sched.tick()
+
+    assert sched.failures == 1
+
+
+async def test_a_successful_tick_clears_the_backoff(tmp_path):
+    roots = RootList(settings())
+    roots.from_client([tmp_path.as_uri()])
+    sched = scheduler(roots, syncer(), sync_jitter=0.0)
+    sched.failures = 4
+
+    await sched.tick()
+
+    assert sched.failures == 0
+    assert sched.delay() == 300.0
+
+
+async def test_a_root_that_was_never_indexed_is_skipped_not_retried(tmp_path):
+    """Indexing it uninvited would spend an hour of someone's GPU on a decision the user
+    has not made. It is skipped, logged once, and does not count as a failure."""
+    roots = RootList(settings())
+    roots.from_client([tmp_path.as_uri()])
+    sched = scheduler(roots, syncer(raises=NotIndexed(str(tmp_path))))
+
+    await sched.tick()
+    await sched.tick()
+
+    assert sched.failures == 0
+    assert sched._unindexed == {str(tmp_path.resolve())}
+
+
+async def test_the_loop_ticks_and_can_be_woken_early(tmp_path):
+    """A folder added to the workspace should be indexed on the next tick, not up to a
+    full interval later."""
+    roots = RootList(settings())
+    roots.from_client([tmp_path.as_uri()])
+    calls = []
+    sched = scheduler(roots, syncer(calls=calls), sync_interval_seconds=3600,
+                      sync_jitter=0.0)
+
+    await sched.start()
+    try:
+        sched.wake()
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+            if calls:
+                break
+    finally:
+        await sched.stop()
+
+    assert calls, "waking the scheduler did not bring the tick forward"
+
+
+async def test_stopping_a_scheduler_that_never_started_is_fine():
+    await scheduler(RootList(settings())).stop()
+
+
+# -- reporting -----------------------------------------------------------------------------
+
+
+def test_a_run_that_happened_reports_the_sync_summary():
+    result = SyncResult(codebase_path="/repo", collection="code_x", files_scanned=4)
+    assert "nothing changed" in Run(path="/repo", result=result).summary()
+
+
+def test_a_joined_run_with_no_progress_yet_still_says_something():
+    assert "already running" in Run(path="/repo", joined=True).summary()

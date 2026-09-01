@@ -118,10 +118,18 @@ class Runtime:
     """
 
     def __init__(self, settings: Settings) -> None:
+        from .pipeline.scheduler import Coordinator, RootList, Scheduler
+
         self.settings = settings
         self._store = None
         self._embedder = None
         self._lock = None
+        #: P15: what this server keeps current. Populated from the client's roots on the
+        #: first tool call and on every `roots/list_changed`, from `CBCODESEARCH_ROOTS` until
+        #: then.
+        self.roots = RootList(settings)
+        self.coordinator = Coordinator(settings, clients=self.clients)
+        self.scheduler = Scheduler(self.coordinator, self.roots, settings)
 
     async def clients(self):
         import asyncio
@@ -145,6 +153,7 @@ class Runtime:
             return self._store, self._embedder
 
     async def close(self) -> None:
+        await self.scheduler.stop()
         store, embedder = self._store, self._embedder
         self._store = self._embedder = None
         if embedder is not None:
@@ -201,42 +210,76 @@ def _todo(tool: str) -> ToolError:
 _roots_reported = False
 
 
-async def report_client_roots(context: Context) -> list[str]:
-    """Log the workspace roots the client advertises. **P15 groundwork.**
+async def list_client_roots(session) -> list[str] | None:
+    """The workspace roots the client advertises, or None when it has no such capability.
 
-    The scheduler's scope is the MCP client's roots list: in a multi-root workspace each
-    root is its own physical codebase and therefore its own collection, and the periodic
-    sync covers all of them. Before building on that, record what a real client sends: the
-    protocol says only that `roots` is an ordered array of `{uri, name}` with no notion of
-    a primary one, so "the first is the workspace root" is a client convention to be
-    measured, not assumed.
+    `roots/list` is a call *back* to the client, so it needs a live session: reachable
+    from a request `Context` or a notification's context, never from the lifespan
+    (`MCPServer` has no `.session`, and a lifespan probe would report "no roots" every
+    time, a false negative worse than no probe).
 
-    Called from a tool handler, not from the lifespan: `roots/list` is a call back to the
-    client, and the session that can make it is only reachable through a request
-    `Context`. (`MCPServer` has no `.session`; a lifespan probe would fail every time and
-    log "no roots capability", a false negative, which is worse than no probe.)
-
-    A client without the roots capability is supported; `CBCODESEARCH_ROOTS` is the documented
-    fallback.
+    None and `[]` are different answers: no capability means fall back to `CBCODESEARCH_ROOTS`,
+    while an empty list from a client that *has* the capability means no folders are
+    open, and syncing the env fallback then would sync something the user closed.
     """
     global _roots_reported
 
     try:
-        result = await context.session.list_roots()
+        result = await session.list_roots()
     except Exception as exc:  # noqa: BLE001 - no roots capability is a normal answer
         if not _roots_reported:
             log.info("client advertises no workspace roots (%s); "
                      "CBCODESEARCH_ROOTS is the fallback", type(exc).__name__)
             _roots_reported = True
-        return []
+        return None
 
-    roots = [str(root.uri) for root in result.roots]
     if not _roots_reported:
-        log.info("client workspace roots: %d, in the order sent", len(roots))
+        log.info("client workspace roots: %d, in the order sent", len(result.roots))
         for position, root in enumerate(result.roots):
             log.info("  root[%d] uri=%s name=%s", position, root.uri, root.name)
         _roots_reported = True
-    return roots
+    return [str(root.uri) for root in result.roots]
+
+
+async def update_roots(runtime, session) -> None:
+    """Pull the client's roots into the sync list, and wake the scheduler if they moved.
+
+    Called from every tool handler rather than on a timer: a background loop has no
+    session to ask. A workspace folder added while the agent is idle is picked up by its
+    next tool call, and `roots/list_changed` covers the rest.
+    """
+    uris = await list_client_roots(session)
+    if uris is None:
+        return
+    if runtime.roots.from_client(uris):
+        # A folder just joined the workspace: index it on the next tick rather than up to
+        # a full interval from now.
+        runtime.scheduler.wake()
+
+
+def _install_roots_listener(server: MCPServer) -> None:
+    """Subscribe to `roots/list_changed`, so adding a folder to the workspace starts
+    indexing it without waiting for the agent's next tool call (P15).
+
+    Registered on the low-level server because that is where notification handlers live;
+    the handler's context carries both the session to ask and the lifespan state to
+    update. A client that never sends the notification loses nothing: every tool call
+    re-reads the roots anyway.
+    """
+    from mcp import types
+
+    async def roots_changed(context, _params) -> None:
+        runtime = (context.lifespan_context or {}).get("runtime")
+        if runtime is None:  # pragma: no cover - the lifespan always provides one
+            return
+        try:
+            await update_roots(runtime, context.session)
+        except Exception:  # a notification handler must never kill the server
+            log.exception("could not re-read the workspace roots")
+
+    server._lowlevel_server.add_notification_handler(
+        types.RootsListChangedNotification.model_fields["method"].default,
+        types.NotificationParams, roots_changed)
 
 
 def build_server(settings: Settings | None = None) -> MCPServer:
@@ -250,6 +293,10 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         log.info("cbcodesearch %s serving on stdio (fusion=%s, model=%s)",
                  __version__, settings.fusion, settings.ollama_model)
         runtime = Runtime(settings)
+        # Started before the first tool call, and harmless with an empty root list: the
+        # tick returns without connecting to anything, so a server launched against a
+        # broken stack still comes up (and `doctor` stays reachable).
+        await runtime.scheduler.start()
         try:
             yield {"settings": settings, "runtime": runtime}
         finally:
@@ -262,6 +309,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         instructions=INSTRUCTIONS,
         lifespan=lifespan,
     )
+    _install_roots_listener(server)
 
     @server.tool(name="search", description=SEARCH_DESCRIPTION)
     async def search(
@@ -309,14 +357,51 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         return format_search_result(result, filtered=bool(subtree or include))
 
     @server.tool(name="index", description=INDEX_DESCRIPTION)
-    async def index(codebase: str | None = None, rehash: bool = False) -> str:
+    async def index(context: Context, codebase: str | None = None,
+                    rehash: bool = False) -> str:
         """Build a codebase's index, or sync one that exists.
 
         Args:
             codebase: absolute path of the codebase. Omit to sync every workspace root.
             rehash: re-hash every file instead of trusting size and mtime.
         """
-        raise _todo("index")
+        from .embed.ollama import EmbeddingError
+        from .pipeline.scheduler import sync_all
+        from .store.couchbase import StoreError
+
+        runtime: Runtime = context.request_context.lifespan_context["runtime"]
+        await update_roots(runtime, context.session)
+
+        # No codebase means "everything this server is responsible for" (P15): in a
+        # single-folder workspace the one obvious thing, in a multi-root one all of them,
+        # so an agent never has to know which root it is standing in.
+        paths = [codebase] if codebase else [str(root) for root in runtime.roots.current()]
+        if not paths:
+            raise ToolError(
+                "cbcodesearch: nothing to index. This server has no workspace roots: "
+                "pass an absolute path, or set CBCODESEARCH_ROOTS.")
+
+        try:
+            report = await sync_all(runtime.coordinator, paths, rehash=rehash)
+        except (StoreError, EmbeddingError) as exc:
+            raise ToolError(f"cbcodesearch: {exc}") from exc
+        except Exception as exc:
+            detail = str(exc) or type(exc).__name__
+            raise ToolError(
+                f"cbcodesearch: index failed ({detail}). The Couchbase or Ollama stack may be "
+                f"unreachable. Run `cbcodesearch doctor` to see which."
+            ) from exc
+        lines = [run.summary() for run in report.runs]
+        if report.unindexed:
+            # A first build lands in its own step. One unindexed folder must not hide the
+            # roots that did sync, so it is a line in the report; alone, it is the honest
+            # failure of the call.
+            note = (f"{_todo('index').args[0]} Not indexed yet: "
+                    f"{', '.join(report.unindexed)}.")
+            if not lines:
+                raise ToolError(note)
+            lines.append(note)
+        return "\n".join(lines)
 
     @server.tool(name="status", description=STATUS_DESCRIPTION)
     async def status(context: Context, codebase: str | None = None) -> str:
@@ -326,15 +411,13 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             codebase: one codebase, by absolute path. Omit to list every indexed
                 codebase.
         """
-        # P15 groundwork: record what this client advertises, once per process. Echoed in
-        # the reply while the tool is unimplemented: the client relays our stderr only
-        # around startup, so the measurement would otherwise be invisible.
-        roots = await report_client_roots(context)
-        observed = ("client advertises no workspace roots"
-                    if not roots else
-                    "client workspace roots, in the order sent: "
-                    + "; ".join(f"[{i}] {uri}" for i, uri in enumerate(roots)))
-        raise ToolError(f"{_todo('status').args[0]} Roots probe: {observed}.")
+        # The tool itself lands in its own step, but the roots probe is live now, and
+        # echoing the sync list is the only way to see it: the client relays our stderr
+        # only around startup.
+        runtime: Runtime = context.request_context.lifespan_context["runtime"]
+        await update_roots(runtime, context.session)
+        raise ToolError(f"{_todo('status').args[0]} "
+                        f"Sync list: {runtime.roots.describe()}.")
 
     @server.tool(name="delete", description=DELETE_DESCRIPTION)
     async def delete(codebase: str) -> str:

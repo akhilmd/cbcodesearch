@@ -410,8 +410,20 @@ class CouchbaseStore:
 
     async def require_compatible_meta(self, collection_name: str, codebase_path: str,
                                       dimension: int | None = None) -> Meta:
-        """The search path's gate: read `__meta__` and refuse if it disagrees (P4)."""
-        recorded = await self.read_meta(collection_name)
+        """The search path's gate: read `__meta__` and refuse if it disagrees (P4).
+
+        An absent collection reports as `NotIndexed` here, though `read_meta` raises the
+        more specific `CollectionNotFound`. Every caller of this gate asks one question,
+        has this codebase been indexed, and a collection that was never created is the
+        strongest possible no. Keeping the two apart made a *first* index impossible: the
+        callers that fall back to building one (`_index_one`, `sync_all`) catch only
+        `NotIndexed`, so a codebase with no collection took the error path while a
+        collection that merely lacked `__meta__` took the build path.
+        """
+        try:
+            recorded = await self.read_meta(collection_name)
+        except CollectionNotFound:
+            raise NotIndexed(codebase_path) from None
         if recorded is None:
             raise NotIndexed(codebase_path)
         self.check_compatible(recorded, dimension)
