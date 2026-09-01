@@ -18,10 +18,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import socket
+import uuid
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
-from ..config import Settings
+from ..config import Settings, describe_mismatch, diff_payloads
+from . import keys as k
+from .schema import SCHEMA_VERSION, Meta
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from acouchbase.cluster import Cluster
@@ -77,6 +82,40 @@ class BucketNotFound(StoreError):
     def __init__(self, name: str) -> None:
         super().__init__(f"bucket {name!r} does not exist")
         self.name = name
+
+
+class NotIndexed(StoreError):
+    """The collection exists but has no `__meta__`, so nothing has been indexed into it.
+
+    Distinct from `CollectionNotFound` on purpose: a collection with no meta is half-built
+    or hand-made, and "not indexed" is right where "does not exist" would be a lie.
+    """
+
+    def __init__(self, codebase_path: str) -> None:
+        super().__init__(f"{codebase_path} is not indexed yet: run index first")
+        self.codebase_path = codebase_path
+
+
+class IncompatibleCollection(StoreError):
+    """P4: this server's configuration does not match what the collection was built with.
+
+    Raised on both the write and the search path. Writing would mix vectors that cannot be
+    compared; searching would rank a query encoded one way against documents encoded
+    another, and return plausible-looking results while doing it. That is what makes
+    silence unacceptable.
+    """
+
+    def __init__(self, message: str, *, differences: list[tuple[str, Any, Any]] | None = None,
+                 schema_version: tuple[int, int] | None = None) -> None:
+        super().__init__(message)
+        self.differences = differences or []
+        self.schema_version = schema_version
+
+
+def process_identity() -> str:
+    """`pid@host:uuid`: who is writing. Recorded on manifests and held by leases, so "which
+    server is doing this?" is answerable from the data rather than from `ps`."""
+    return f"{os.getpid()}@{socket.gethostname()}:{uuid.uuid4().hex[:8]}"
 
 
 class CouchbaseStore:
@@ -247,6 +286,83 @@ class CouchbaseStore:
         if await self.collection_exists(name, use_cache=False):
             return exc
         return CollectionNotFound(name, self.settings.scope, self.settings.bucket)
+
+    # -- __meta__ and P4 ---------------------------------------------------------------
+
+    async def read_meta(self, collection_name: str) -> Meta | None:
+        """The collection's `__meta__`, or None when it has never been written."""
+        from couchbase.exceptions import DocumentNotFoundException
+
+        collection = await self.collection(collection_name)
+        try:
+            result = await collection.get(k.META_KEY)
+        except DocumentNotFoundException:
+            return None
+        except Exception as exc:
+            raise await self.translate_timeout(collection_name, exc) from exc
+        return Meta.from_document(result.content_as[dict])
+
+    async def ensure_meta(self, collection_name: str, codebase_path: str,
+                          dimension: int | None = None, created_by: str = "") -> Meta:
+        """Write `__meta__` once, or adopt and validate the one already there (P4).
+
+        `insert`, never `upsert`: a creation race then resolves itself. The loser gets
+        `DocumentExists`, reads the winner's document and validates against it. A second
+        server joining an existing collection does exactly the same, so the race path is
+        the normal path, not a special case.
+        """
+        from couchbase.exceptions import DocumentExistsException
+
+        collection = await self.collection(collection_name)
+        mine = Meta.from_settings(self.settings, codebase_path, dimension,
+                                  created_by or process_identity())
+        try:
+            await collection.insert(k.META_KEY, mine.to_document())
+        except DocumentExistsException:
+            recorded = await self.read_meta(collection_name)
+            if recorded is None:  # pragma: no cover - a delete between insert and read
+                raise NotIndexed(codebase_path) from None
+            self.check_compatible(recorded, dimension)
+            return recorded
+        return mine
+
+    async def require_compatible_meta(self, collection_name: str, codebase_path: str,
+                                      dimension: int | None = None) -> Meta:
+        """The search path's gate: read `__meta__` and refuse if it disagrees (P4)."""
+        recorded = await self.read_meta(collection_name)
+        if recorded is None:
+            raise NotIndexed(codebase_path)
+        self.check_compatible(recorded, dimension)
+        return recorded
+
+    def check_compatible(self, recorded: Meta, dimension: int | None = None) -> None:
+        """Raise `IncompatibleCollection` naming the differing field, or return.
+
+        The message carries both remedies P4 requires (match the recorded configuration, or
+        re-index with rebuild), because "fingerprint mismatch" alone gives the user nothing
+        to act on.
+        """
+        if recorded.schema_version != SCHEMA_VERSION:
+            raise IncompatibleCollection(
+                f"this collection was written with schema version "
+                f"{recorded.schema_version}, this server speaks {SCHEMA_VERSION}. "
+                "Content-addressed documents cannot be upgraded in place, so the remedy "
+                "is to re-index with force=true.",
+                schema_version=(SCHEMA_VERSION, recorded.schema_version))
+
+        mine = self.settings.meta_payload(dimension)
+        if dimension is None:
+            # The dimension is probed from the model, not configured, and Phase 2 has no
+            # embedding client yet. Adopt the recorded value rather than report a difference
+            # we have not measured; the model name, which determines it, is still compared.
+            # Phase 4 passes the probed value and this goes away.
+            mine["embedding"]["dimension"] = recorded.embedding.get("dimension")
+
+        differences = diff_payloads(mine, recorded.comparability_payload())
+        if differences:
+            raise IncompatibleCollection(
+                describe_mismatch(mine, recorded.comparability_payload()),
+                differences=differences)
 
     async def query(self, statement: str, **options: Any) -> list[Any]:
         from couchbase.options import QueryOptions

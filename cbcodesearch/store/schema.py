@@ -48,7 +48,13 @@ VECTOR_FIELDS = ("dense_vector", "sparse_vector")
 
 def utc_now() -> str:
     """Timestamps are ISO-8601 UTC strings: readable in the Workbench, sortable as text,
-    free of the timezone ambiguity that makes two servers disagree."""
+    and free of the timezone ambiguity that makes two servers disagree.
+
+    Filled in at construction, never inside `to_document()`. Serializing a value the object
+    does not hold means the returned object disagrees with what was stored, and
+    `to_document()` returns different bytes each call, so a caller comparing a document to
+    itself finds a difference.
+    """
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
@@ -88,6 +94,7 @@ class Chunk:
             self.file_extension = "." + self.relative_path.rsplit(".", 1)[-1]
         if self.sparse_vector is not None:
             validate_sparse_vector(self.sparse_vector)
+        self.indexed_at = self.indexed_at or utc_now()
 
     def to_document(self) -> dict[str, Any]:
         return _drop_none({
@@ -102,7 +109,7 @@ class Chunk:
             "language": self.language,
             "dense_vector": self.dense_vector,
             "sparse_vector": self.sparse_vector,
-            "indexedAt": self.indexed_at or utc_now(),
+            "indexedAt": self.indexed_at,
         })
 
     @classmethod
@@ -170,6 +177,9 @@ class FileManifest:
     generation: int = 0
     failures: int = 0
 
+    def __post_init__(self) -> None:
+        self.indexed_at = self.indexed_at or utc_now()
+
     def to_document(self) -> dict[str, Any]:
         return {
             "type": FILE,
@@ -179,7 +189,7 @@ class FileManifest:
             "mtimeNs": self.mtime_ns,
             "chunkIds": self.chunk_ids,
             "fingerprint": self.fingerprint,
-            "indexedAt": self.indexed_at or utc_now(),
+            "indexedAt": self.indexed_at,
             "indexerId": self.indexer_id,
             "generation": self.generation,
             "failures": self.failures,
@@ -215,6 +225,9 @@ class Meta:
     created_at: str = ""
     created_by: str = ""
 
+    def __post_init__(self) -> None:
+        self.created_at = self.created_at or utc_now()
+
     @classmethod
     def from_settings(cls, settings: Settings, codebase_path: str, dimension: int | None = None,
                       created_by: str = "") -> Meta:
@@ -238,7 +251,7 @@ class Meta:
             "type": META,
             "schemaVersion": self.schema_version,
             "codebasePath": self.codebase_path,
-            "createdAt": self.created_at or utc_now(),
+            "createdAt": self.created_at,
             "createdBy": self.created_by,
             "embedding": self.embedding,
             "chunking": self.chunking,
@@ -270,12 +283,15 @@ class Stats:
     updated_at: str = ""
     rebuilt_at: str = ""
 
+    def __post_init__(self) -> None:
+        self.updated_at = self.updated_at or utc_now()
+
     def to_document(self) -> dict[str, Any]:
         return {
             "type": STATS,
             "documentCount": self.document_count,
             "df": self.df,
-            "updatedAt": self.updated_at or utc_now(),
+            "updatedAt": self.updated_at,
             "rebuiltAt": self.rebuilt_at,
         }
 
@@ -317,13 +333,16 @@ class SyncState:
     churn_since_build: dict[str, int] = field(
         default_factory=lambda: {"inserts": 0, "deletes": 0, "revectors": 0})
 
+    def __post_init__(self) -> None:
+        self.last_sync_at = self.last_sync_at or utc_now()
+
     def to_document(self) -> dict[str, Any]:
         return {
             "type": SYNC,
             "rootHash": self.root_hash,
             "tree": self.tree,
             "fileCount": self.file_count,
-            "lastSyncAt": self.last_sync_at or utc_now(),
+            "lastSyncAt": self.last_sync_at,
             "lastSyncDurationMs": self.last_sync_duration_ms,
             "lastResult": self.last_result,
             "fullHashCounter": self.full_hash_counter,
@@ -359,15 +378,21 @@ class Lease:
     files_done: int = 0
     files_total: int = 0
 
-    def to_document(self) -> dict[str, Any]:
+    def __post_init__(self) -> None:
         now = utc_now()
+        self.started_at = self.started_at or now
+        #: A heartbeat writes this explicitly on every renewal; the default only covers
+        #: the initial acquire.
+        self.heartbeat_at = self.heartbeat_at or now
+
+    def to_document(self) -> dict[str, Any]:
         return {
             "type": LEASE,
             "holder": self.holder,
             "host": self.host,
             "pid": self.pid,
-            "startedAt": self.started_at or now,
-            "heartbeatAt": self.heartbeat_at or now,
+            "startedAt": self.started_at,
+            "heartbeatAt": self.heartbeat_at,
             "stage": self.stage,
             "filesDone": self.files_done,
             "filesTotal": self.files_total,

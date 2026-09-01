@@ -73,6 +73,19 @@ def test_timestamps_are_filled_in_and_sortable():
     assert document["updatedAt"] > "2020-01-01T00:00:00.000Z"
 
 
+@pytest.mark.parametrize("name, make, cls", ROUND_TRIPS, ids=[r[0] for r in ROUND_TRIPS])
+def test_to_document_is_pure(name, make, cls):
+    """Timestamps are filled at construction, never inside `to_document()`.
+
+    Serializing a value the object does not hold has two consequences, both seen in a live
+    test: the returned object disagrees with what was stored, and two calls produce
+    different bytes, so comparing a document to itself finds a difference.
+    """
+    original = make()
+    assert original.to_document() == original.to_document()
+    assert cls.from_document(original.to_document()).to_document() == original.to_document()
+
+
 # -- only chunks carry vectors ---------------------------------------------------------
 
 
