@@ -55,11 +55,26 @@ INCLUDE_FIELDS = ("relativePath", "fileExtension")
 DENSE_DESCRIPTION = "IVF,SQ8"
 SPARSE_DESCRIPTION = "IVF"
 
-#: Scan parameters shared by every arm. `nprobes` is the Phase 0 value; `topNScan` is not
-#: optional: the server's default grows sub-linearly with the limit (≈75 + limit/8), so a
-#: deep arm is silently starved unless it passes `topNScan >= arm_k` (P-INV-23).
+#: Scan parameters shared by every arm. `topNScan` is not optional: the server's default
+#: grows sub-linearly with the limit (≈75 + limit/8), so a deep arm is silently starved
+#: unless it passes `topNScan >= arm_k` (P-INV-23).
+#:
+#: `nprobes` must scale with the corpus (step 5.5): BHIVE trains ~one centroid per
+#: CENTROID_DENSITY vectors (P-INV-5), so a fixed 8 was *exhaustive* on every Phase 0
+#: corpus (≤ 4 centroids) and quietly lost 0.039 dense MRR on kv_engine's 25. Measured
+#: there: parity at nprobes ≈ centroid count (−0.0007 at 24, −0.0001 from 32), for
+#: 10.9 → 14.2 ms. Probing every centroid is correct and cheap at today's scales; whether
+#: a fraction suffices at 100k+ is the Phase 8 measurement the cap marks.
 NPROBES = 8
+NPROBES_MAX = 64
+CENTROID_DENSITY = 1000
 RERANK = True
+
+
+def adaptive_nprobes(document_count: int) -> int:
+    """Probe as many cells as the corpus has centroids, within [NPROBES, NPROBES_MAX]."""
+    centroids = -(-max(0, document_count) // CENTROID_DENSITY)
+    return max(NPROBES, min(NPROBES_MAX, centroids))
 
 BUILD_TIMEOUT_SECONDS = 1800.0
 BUILD_POLL_SECONDS = 1.0
@@ -135,7 +150,7 @@ def build_ddl(keyspace: str, names: list[str]) -> str:
 
 
 def dense_arm(keyspace: str, *, vector: str, limit: int, alias: str = "d",
-              where: str = "") -> str:
+              where: str = "", nprobes: int = NPROBES) -> str:
     """One dense ANN arm, projecting `id` only (P9).
 
     `vector` is the SQL++ expression naming the query vector: a `$parameter` when the arm
@@ -145,17 +160,17 @@ def dense_arm(keyspace: str, *, vector: str, limit: int, alias: str = "d",
     filter_clause = f"WHERE {where} " if where else ""
     return (f'SELECT RAW {{"id": META({alias}).id}} FROM {keyspace} AS {alias} '
             f'{filter_clause}ORDER BY APPROX_VECTOR_DISTANCE({alias}.dense_vector, '
-            f'{vector}, "COSINE", {NPROBES}, {str(RERANK).lower()}, {limit}) ASC '
+            f'{vector}, "COSINE", {nprobes}, {str(RERANK).lower()}, {limit}) ASC '
             f'LIMIT {limit}')
 
 
 def sparse_arm(keyspace: str, *, vector: str, limit: int, alias: str = "s",
-               where: str = "") -> str:
+               where: str = "", nprobes: int = NPROBES) -> str:
     """One sparse ANN arm. Distance is a negated dot product, so ascending is still best."""
     filter_clause = f"WHERE {where} " if where else ""
     return (f'SELECT RAW {{"id": META({alias}).id}} FROM {keyspace} AS {alias} '
             f'{filter_clause}ORDER BY SPARSE_VECTOR_DISTANCE({alias}.sparse_vector, '
-            f'{vector}, {NPROBES}, {limit}) ASC LIMIT {limit}')
+            f'{vector}, {nprobes}, {limit}) ASC LIMIT {limit}')
 
 
 #: The arm each vector index must serve, for the plan assertion.

@@ -334,6 +334,28 @@ async def test_no_servable_index_is_an_error_rather_than_a_full_scan(tmp_path):
         await run(tmp_path, store=FakeStore(states={"ix_primary": ONLINE}))
 
 
+# -- adaptive nprobes (step 5.5) --------------------------------------------------------
+
+
+def test_nprobes_tracks_the_corpus_centroid_count():
+    """BHIVE trains ~one centroid per thousand vectors (P-INV-5), and a fixed nprobes=8
+    was exhaustive on every small corpus while losing 0.039 dense MRR on 24k chunks."""
+    from cbcodesearch.store.indexes import adaptive_nprobes
+
+    assert adaptive_nprobes(0) == 8
+    assert adaptive_nprobes(4_201) == 8       # plasma: fewer centroids than the floor
+    assert adaptive_nprobes(24_370) == 25     # kv_engine: one probe per centroid
+    assert adaptive_nprobes(1_000_000) == 64  # capped until Phase 8 measures deeper
+
+
+async def test_the_arms_probe_as_many_cells_as_the_corpus_has_centroids(tmp_path):
+    store = FakeStore()
+    store.system[k.STATS_KEY]["documentCount"] = 24_370
+    _, store = await run(tmp_path, store=store)
+    assert '"COSINE", 25, true' in store.executed
+    assert "sparse_vector, csq, 25," in store.executed
+
+
 # -- filters (step 5.4) ----------------------------------------------------------------------
 
 

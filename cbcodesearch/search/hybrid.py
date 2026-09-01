@@ -44,6 +44,7 @@ from ..store.indexes import (
     DENSE_INDEX,
     SPARSE_INDEX,
     IndexManager,
+    adaptive_nprobes,
     dense_arm,
     sparse_arm,
 )
@@ -180,7 +181,7 @@ def fusion_options(*, limit: int, weight_dense: float, weight_sparse: float) -> 
 
 def fusion_statement(keyspace: str, *, limit: int, arm_k: int, weight_dense: float,
                      weight_sparse: float, subtree: str = "",
-                     include: Sequence[str] = ()) -> str:
+                     include: Sequence[str] = (), nprobes: int | None = None) -> str:
     """The whole search, as one statement.
 
     The `WITH` clause is load-bearing: `$qv` and `$sq` are ordinary parameters outside the
@@ -188,12 +189,15 @@ def fusion_statement(keyspace: str, *, limit: int, arm_k: int, weight_dense: flo
     by name in each arm (P-INV-25, findings 0.9b). Filters live in **each arm's** WHERE:
     there is no post-filter position in a fusion statement that would not starve the result.
     """
+    from ..store.indexes import NPROBES
+
     options = fusion_options(limit=limit, weight_dense=weight_dense,
                              weight_sparse=weight_sparse)
-    dense = dense_arm(keyspace, vector="cqv", limit=arm_k,
+    nprobes = NPROBES if nprobes is None else nprobes
+    dense = dense_arm(keyspace, vector="cqv", limit=arm_k, nprobes=nprobes,
                       where=filter_clause("d", subtree=subtree,
                                           include=include))
-    sparse = sparse_arm(keyspace, vector="csq", limit=arm_k,
+    sparse = sparse_arm(keyspace, vector="csq", limit=arm_k, nprobes=nprobes,
                         where=filter_clause("s", subtree=subtree,
                                             include=include))
     return (f"WITH cqv AS ($qv), csq AS ($sq) "
@@ -201,13 +205,17 @@ def fusion_statement(keyspace: str, *, limit: int, arm_k: int, weight_dense: flo
 
 
 def single_arm_statement(keyspace: str, *, index: str, limit: int, subtree: str = "",
-                         include: Sequence[str] = ()) -> str:
+                         include: Sequence[str] = (),
+                         nprobes: int | None = None) -> str:
     """One arm, run directly: the degradation when only one index is servable. Fusing one
     list is the identity, so the engine has nothing to do."""
+    from ..store.indexes import NPROBES
+
     arm = dense_arm if index == DENSE_INDEX else sparse_arm
     vector = "$qv" if index == DENSE_INDEX else "$sq"
     alias = "d" if index == DENSE_INDEX else "s"
     return arm(keyspace, vector=vector, limit=limit,
+               nprobes=NPROBES if nprobes is None else nprobes,
                where=filter_clause(alias, subtree=subtree, include=include))
 
 
@@ -314,8 +322,11 @@ async def search(query: str, *, root: str | Path, settings: Settings,
     arm_k = settings.arm_k(limit)
     fetch = limit + OVERFETCH
 
-    dense_vector, sparse_pair = await _query_vectors(query, store, collection, embedder,
-                                                     want_sparse=servable.sparse)
+    dense_vector, sparse_pair, document_count = await _query_vectors(
+        query, store, collection, embedder, want_sparse=servable.sparse)
+    # Probe as many IVF cells as the corpus has centroids (step 5.5): a fixed nprobes
+    # was exhaustive on small corpora and quietly lost 0.039 dense MRR on 24k chunks.
+    nprobes = adaptive_nprobes(document_count)
     arms = tuple(name for name in (DENSE_INDEX, SPARSE_INDEX)
                  if name in servable.arms
                  and (name == DENSE_INDEX or sparse_pair is not None))
@@ -340,20 +351,21 @@ async def search(query: str, *, root: str | Path, settings: Settings,
         scored = await _client_fusion(store, manager, keyspace, parameters,
                                       settings=settings, arm_k=arm_k, fetch=fetch,
                                       subtree=subtree, include=include,
-                                      filtered=filtered)
+                                      filtered=filtered, nprobes=nprobes)
     elif len(arms) == 2:
         statement = fusion_statement(
             keyspace, limit=fetch, arm_k=arm_k,
             weight_dense=settings.fusion_weight_dense,
             weight_sparse=settings.fusion_weight_sparse,
-            subtree=subtree, include=include)
+            subtree=subtree, include=include, nprobes=nprobes)
         await manager.verify_once(f"search:fused{filtered}", statement, expect=arms,
                                   parameters=parameters)
         rows = await store.query(statement, named_parameters=parameters)
         scored = [(row["id"], row["score"]) for row in rows]
     else:
         statement = single_arm_statement(keyspace, index=arms[0], limit=max(arm_k, fetch),
-                                         subtree=subtree, include=include)
+                                         subtree=subtree, include=include,
+                                         nprobes=nprobes)
         await manager.verify_once(f"search:arm:{arms[0]}{filtered}", statement,
                                   expect=arms[0], parameters=parameters)
         rows = await store.query(statement, named_parameters=parameters)
@@ -374,7 +386,8 @@ async def search(query: str, *, root: str | Path, settings: Settings,
 async def _client_fusion(store: CouchbaseStore, manager: IndexManager, keyspace: str,
                          parameters: dict, *, settings: Settings, arm_k: int, fetch: int,
                          subtree: str = "", include: Sequence[str] = (),
-                         filtered: str = "") -> list[tuple[str, float]]:
+                         filtered: str = "", nprobes: int | None = None,
+                         ) -> list[tuple[str, float]]:
     """Two parameterised arms in parallel, fused here (`CBCODESEARCH_FUSION=client`, §12.7).
 
     The escape hatch for upstream immaturity, and the A/B reference for the server path:
@@ -383,9 +396,11 @@ async def _client_fusion(store: CouchbaseStore, manager: IndexManager, keyspace:
     disagreement between the two modes is therefore a fuser bug, not an arm difference.
     """
     dense_statement = single_arm_statement(keyspace, index=DENSE_INDEX, limit=arm_k,
-                                           subtree=subtree, include=include)
+                                           subtree=subtree, include=include,
+                                           nprobes=nprobes)
     sparse_statement = single_arm_statement(keyspace, index=SPARSE_INDEX, limit=arm_k,
-                                            subtree=subtree, include=include)
+                                            subtree=subtree, include=include,
+                                            nprobes=nprobes)
     await manager.verify_once(f"search:arm:{DENSE_INDEX}{filtered}", dense_statement,
                               expect=DENSE_INDEX, parameters={"qv": parameters["qv"]})
     await manager.verify_once(f"search:arm:{SPARSE_INDEX}{filtered}", sparse_statement,
@@ -406,19 +421,23 @@ async def _query_vectors(query: str, store: CouchbaseStore, collection: str,
     The sparse side needs `__stats__` (the corpus df) and can legitimately come back empty:
     a query of terms the corpus has never seen encodes to nothing, and an empty sparse
     vector matches nothing. That is a reason to run dense alone, not to fail.
+
+    `__stats__` is read even for a dense-only search: its document count sizes `nprobes`,
+    the one number an arm needs about the corpus it is scanning.
     """
     async def sparse():
-        if not want_sparse:
-            return None
         stats = await StatsStore(store, collection).read()
+        if not want_sparse:
+            return None, stats.document_count
         if not stats.document_count:
             log.debug("%s has no __stats__ yet; searching dense only", collection)
-            return None
+            return None, 0
         vector = encode_query(query, df=stats.df, document_count=stats.document_count)
-        return vector.as_pair() if vector.indices else None
+        return (vector.as_pair() if vector.indices else None), stats.document_count
 
-    dense_vector, sparse_pair = await asyncio.gather(embedder.embed_query(query), sparse())
-    return dense_vector, sparse_pair
+    dense_vector, (sparse_pair, document_count) = await asyncio.gather(
+        embedder.embed_query(query), sparse())
+    return dense_vector, sparse_pair, document_count
 
 
 async def _hydrate(store: CouchbaseStore, collection: str,
