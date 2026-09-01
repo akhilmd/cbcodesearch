@@ -31,11 +31,11 @@ from .units import Unit
 log = logging.getLogger(__name__)
 
 #: Target chunk size in characters (`CBCODESEARCH_CHUNK_SIZE`).
-DEFAULT_CHUNK_SIZE = 2500
+DEFAULT_CHUNK_SIZE = 1200
 
 #: Characters of the previous chunk carried into this one's embedded text
 #: (`CBCODESEARCH_CHUNK_OVERLAP`). Never part of identity.
-DEFAULT_OVERLAP = 300
+DEFAULT_OVERLAP = 0
 
 #: Below this a chunk is not worth an embedding: a closing brace, a lone `}` plus a blank
 #: line, an `import` on its own. Packing means few of these survive to be dropped.

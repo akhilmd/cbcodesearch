@@ -266,9 +266,11 @@ def test_overlap_never_exceeds_its_budget_by_more_than_one_line():
 
 
 def test_counters_report_what_the_gate_measures():
+    # Explicit budget: this test is about the counters, not the default chunk size, and it
+    # silently changed meaning when the default moved.
     counters = PackCounters()
-    counters.record(pack("a.go", [unit(1, 15, body(600, "a"))]))
-    counters.record(pack("b.go", [unit(1, 15, body(1800, "b"))]))
+    counters.record(pack("a.go", [unit(1, 15, body(600, "a"))], chunk_size=2500))
+    counters.record(pack("b.go", [unit(1, 15, body(1800, "b"))], chunk_size=2500))
 
     assert counters.files == 2 and counters.chunks == 2
     assert counters.percentile(0.5) > 0

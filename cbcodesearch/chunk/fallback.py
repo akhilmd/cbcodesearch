@@ -15,7 +15,7 @@ from .units import Unit
 
 #: A window is closed once adding the next line would cross this. A single line longer
 #: than the budget becomes its own oversized window rather than being cut in half.
-DEFAULT_MAX_CHARS = 2500
+DEFAULT_MAX_CHARS = 1200
 
 
 def line_windows(lines: list[str], *, max_chars: int = DEFAULT_MAX_CHARS,

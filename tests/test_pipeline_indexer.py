@@ -219,6 +219,22 @@ async def test_the_manifest_lists_the_chunks_it_produced(tmp_path):
     assert manifest["fileHash"] and manifest["size"] > 0
 
 
+async def test_the_configured_chunk_budget_actually_reaches_the_chunker(tmp_path):
+    """Regression. The pipeline used to call the chunker with its defaults and drop
+    `settings.chunk_size` / `chunk_overlap` entirely, while both still fed the config
+    fingerprint (P4). Setting either forced a full re-index and then produced byte-identical
+    chunks: all the cost of a comparability change, none of the effect.
+    """
+    long_file = "\n\n".join(f"func f{n}() int {{\n\treturn {n}\n}}" for n in range(60))
+    root = write_corpus(tmp_path, {"big.go": long_file})
+
+    big = await build_index(root, settings(chunk_size=4000, chunk_overlap=0),
+                               store=FakeStore(), embedder=FakeEmbedder())
+    small = await build_index(root, settings(chunk_size=300, chunk_overlap=0),
+                                 store=FakeStore(), embedder=FakeEmbedder())
+    assert small.chunks > big.chunks * 2, (big.chunks, small.chunks)
+
+
 async def test_statistics_are_folded_once_per_batch_not_per_chunk(tmp_path):
     """§4.5. One `__stats__` write per document would deliberately generate the contention
     the CAS loop's backoff exists to survive."""

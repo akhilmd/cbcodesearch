@@ -202,7 +202,7 @@ def test_meta_payload_diffs_against_a_live_config():
     recorded = s.Meta.from_settings(settings(), "/repo", dimension=768)
     mine = settings(chunk_size=1000).meta_payload(768)
     assert diff_payloads(mine, recorded.comparability_payload()) == [
-        ("chunking.chunkSize", 1000, 2500)]
+        ("chunking.chunkSize", 1000, 1200)]
 
 
 # -- stats folding (P13) ---------------------------------------------------------------

@@ -106,8 +106,14 @@ class Settings(BaseSettings):
     full_hash_every_n_syncs: int = Field(20, ge=1, alias="CBCODESEARCH_FULL_HASH_EVERY_N_SYNCS")
 
     # -- Chunking (comparability-affecting) --------------------------------------------
-    chunk_size: int = Field(2500, ge=1, alias="CBCODESEARCH_CHUNK_SIZE")
-    chunk_overlap: int = Field(300, ge=0, alias="CBCODESEARCH_CHUNK_OVERLAP")
+    #: Measured in step 4.6. 2500 was our own earlier default, set before any of this was
+    #: measured, and at 2500 dense retrieval is the worst point on both corpora. 1200 is a
+    #: compromise: the benchmark favours ever-smaller chunks by construction, so its
+    #: optimum is not trusted.
+    chunk_size: int = Field(1200, ge=1, alias="CBCODESEARCH_CHUNK_SIZE")
+    #: Off. Overlap cost up to 0.101 dense MRR in every configuration measured, and
+    #: separately revectors 2-4% of a file's chunks per single-line edit (P12).
+    chunk_overlap: int = Field(0, ge=0, alias="CBCODESEARCH_CHUNK_OVERLAP")
     chunk_header: Literal["path", "off"] = Field("path", alias="CBCODESEARCH_CHUNK_HEADER")
 
     # -- Corpus selection (NOT comparability-affecting; see fingerprint()) --------------

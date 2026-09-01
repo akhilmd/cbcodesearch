@@ -145,12 +145,20 @@ def embedded_text(chunk: PackedChunk, *, header: str) -> str:
         else chunk.embedded_text
 
 
-def file_chunks(root: Path, relative_path: str) -> tuple[list[PackedChunk], bytes]:
-    """Chunk one file. Raises on anything unreadable so the caller can count it (§5.4)."""
+def file_chunks(root: Path, relative_path: str,
+                settings: Settings) -> tuple[list[PackedChunk], bytes]:
+    """Chunk one file. Raises on anything unreadable so the caller can count it (§5.4).
+
+    The budget and overlap come from `settings`, not the chunker's defaults. They were once
+    dropped here, which made `CBCODESEARCH_CHUNK_SIZE` and `CBCODESEARCH_CHUNK_OVERLAP` inert while still
+    feeding the config fingerprint (P4): changing either forced a full re-index and then
+    produced byte-identical chunks.
+    """
     raw = (root / relative_path).read_bytes()
     text = raw.decode("utf-8")
-    result = split(relative_path, text)
-    return list(pack(relative_path, result.units).chunks), raw
+    result = split(relative_path, text, max_chars=settings.chunk_size)
+    return list(pack(relative_path, result.units, chunk_size=settings.chunk_size,
+                     overlap=settings.chunk_overlap).chunks), raw
 
 
 async def build_index(root: str | Path, settings: Settings, *, rebuild: bool = False,
@@ -226,7 +234,7 @@ async def _run(root: Path, settings: Settings, store: CouchbaseStore,
 
     for scanned_file in scanned.files:
         try:
-            chunks, raw = file_chunks(root, scanned_file.relative_path)
+            chunks, raw = file_chunks(root, scanned_file.relative_path, settings)
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             # One bad file must not stop a corpus (§5.4). Counted, never silent.
             result.files_failed += 1

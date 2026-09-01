@@ -103,9 +103,9 @@ async def test_a_different_chunk_size_is_refused_on_the_write_path(store, temp_c
 
     message = str(excinfo.value)
     assert "chunking.chunkSize" in message
-    assert "1800" in message and "2500" in message
+    assert "1800" in message and "1200" in message
     assert "force=true" in message  # both remedies named
-    assert excinfo.value.differences == [("chunking.chunkSize", 1800, 2500)]
+    assert excinfo.value.differences == [("chunking.chunkSize", 1800, 1200)]
 
 
 async def test_the_same_disagreement_is_refused_on_the_search_path(store, temp_collection_name):
@@ -127,7 +127,7 @@ async def test_the_same_disagreement_is_refused_on_the_search_path(store, temp_c
 
 @pytest.mark.parametrize("overrides, field", [
     ({"chunk_size": 1800}, "chunking.chunkSize"),
-    ({"chunk_overlap": 0}, "chunking.overlap"),
+    ({"chunk_overlap": 300}, "chunking.overlap"),   # non-default since step 4.6
     ({"chunk_header": "off"}, "chunking.header"),
     ({"ollama_model": "nomic-embed-text"}, "embedding.model"),
 ])

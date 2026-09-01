@@ -148,6 +148,35 @@ def test_the_fast_dense_index_agrees_with_the_plain_definition():
     assert index.ranking([0.0] * 16) == []
 
 
+def test_the_inverted_sparse_index_agrees_with_the_plain_definition():
+    """Same guarantee as the dense accelerator: it must not drift from the oracle. Includes
+    documents sharing no dimension with the query (which the plain version scores at zero
+    and drops) and deliberate ties."""
+    import random
+
+    from cbcodesearch.eval.harness import SparseIndex
+
+    random.seed(23)
+    documents = []
+    for identifier in range(60):
+        dimensions = sorted(random.sample(range(40), random.randint(1, 6)))
+        documents.append(Document(
+            identifier, "f.go", 1,
+            sparse=SparseVector(tuple(dimensions),
+                                tuple(round(random.random(), 3) for _ in dimensions))))
+    documents.append(Document(60, "far.go", 1, sparse=SparseVector((999,), (1.0,))))
+    documents.append(Document(61, "dup.go", 1, sparse=documents[4].sparse))
+
+    index = SparseIndex(documents)
+    for _ in range(25):
+        dimensions = sorted(random.sample(range(40), 3))
+        query = SparseVector(tuple(dimensions), tuple(1.0 + n for n in range(3)))
+        assert index.ranking(query) == sparse_ranking(query, documents)
+        assert index.ranking(query, limit=5) == sparse_ranking(query, documents, limit=5)
+
+    assert index.ranking(SparseVector((), ())) == []
+
+
 def test_dense_and_sparse_rankings_agree_with_their_scores():
     documents = [
         Document(0, "a.go", 1, dense=[1.0, 0.0], sparse=sparse({1: 1.0})),

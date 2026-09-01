@@ -40,7 +40,7 @@ def test_defaults_need_no_environment():
     assert s.bucket == "cbcodesearch"
     assert s.scope == "_default"
     assert s.ollama_model == "embeddinggemma"
-    assert (s.chunk_size, s.chunk_overlap, s.chunk_header) == (2500, 300, "path")
+    assert (s.chunk_size, s.chunk_overlap, s.chunk_header) == (1200, 0, "path")
     assert (s.embed_concurrency, s.embed_batch) == (2, 64)  # P-INV-29/30 measured optima
     assert s.fusion == "server"  # P8 final
     assert s.username == "" and s.password == ""  # unset, not invalid
@@ -123,7 +123,7 @@ def test_normalisation():
 @pytest.mark.parametrize(
     "kw",
     [
-        {"chunk_overlap": 2500, "chunk_size": 2500},  # overlap must be smaller
+        {"chunk_overlap": 1200, "chunk_size": 1200},  # overlap must be smaller
         {"chunk_overlap": 3000},
         {"embed_batch": cfg.OLLAMA_MAX_BATCH + 1},  # P-INV-29 hard limit
         {"embed_batch": 0},
@@ -192,7 +192,7 @@ def test_fingerprint_ignores_settings_that_do_not_change_a_vector(kw):
 COMPARABILITY = [
     {"ollama_model": "nomic-embed-text"},
     {"chunk_size": 1800},
-    {"chunk_overlap": 0},
+    {"chunk_overlap": 300},   # non-default: overlap defaults to 0 (step 4.6)
     {"chunk_header": "off"},
 ]
 
@@ -251,14 +251,14 @@ def test_payload_key_order_does_not_matter():
 def test_diff_names_the_field_and_both_values():
     mine = settings(chunk_size=1000).meta_payload(768)
     recorded = settings().meta_payload(768)
-    assert diff_payloads(mine, recorded) == [("chunking.chunkSize", 1000, 2500)]
+    assert diff_payloads(mine, recorded) == [("chunking.chunkSize", 1000, 1200)]
 
 
 def test_mismatch_message_is_actionable():
     mine = settings(chunk_size=1000, ollama_model="nomic").meta_payload(768)
     recorded = settings().meta_payload(1024)
     msg = describe_mismatch(mine, recorded)
-    assert "chunking.chunkSize" in msg and "1000" in msg and "2500" in msg
+    assert "chunking.chunkSize" in msg and "1000" in msg and "1200" in msg
     assert "embedding.model" in msg and "embedding.dimension" in msg
     assert "force=true" in msg  # both remedies named (P4)
     assert "recorded configuration" in msg

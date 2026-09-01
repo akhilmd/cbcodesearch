@@ -221,5 +221,37 @@ class DenseIndex:
 
 def sparse_ranking(query_vector: SparseVector, documents: Sequence[Document],
                    limit: int | None = None) -> list[int]:
+    """The definition: an exact dot product against every document, in plain Python.
+
+    See `SparseIndex` for the same computation arranged to finish on a real corpus.
+    """
     return rank([(document.identifier, sparse_dot(query_vector, document.sparse))
                  for document in documents if document.sparse is not None], limit)
+
+
+class SparseIndex:
+    """`sparse_ranking` over an inverted index, built once for the corpus.
+
+    Same score, not an approximation: the postings are the same weights, and the only
+    documents skipped share no dimension with the query, which `rank` drops anyway.
+
+    The plain version rebuilds a dict of every document's dimensions per query, O(queries ×
+    documents) with a large constant: 179 s for one arm on plasma, and Phase 8's corpus is 18×
+    larger. A query has at most 10 dimensions (P16), so their postings touch a small fraction
+    of the corpus.
+    """
+
+    def __init__(self, documents: Sequence[Document]) -> None:
+        self.postings: dict[int, list[tuple[int, float]]] = {}
+        for document in documents:
+            if document.sparse is None:
+                continue
+            for index, weight in zip(document.sparse.indices, document.sparse.values):
+                self.postings.setdefault(index, []).append((document.identifier, weight))
+
+    def ranking(self, query_vector: SparseVector, limit: int | None = None) -> list[int]:
+        scores: dict[int, float] = {}
+        for index, weight in zip(query_vector.indices, query_vector.values):
+            for identifier, stored in self.postings.get(index, ()):
+                scores[identifier] = scores.get(identifier, 0.0) + weight * stored
+        return rank(list(scores.items()), limit)
