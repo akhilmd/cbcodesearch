@@ -66,15 +66,20 @@ class StatsContention(StoreError):
 
 
 def sparse_index_keys(chunk: dict[str, Any]) -> Iterable[str]:
-    """Default rebuild extractor: the sparse dimensions a chunk occupies.
+    """Rebuild extractor: the sparse dimensions a chunk occupies.
 
-    Keyed by dimension index rather than by term because that is what the stored document
-    carries; a term-keyed rebuild would have to re-tokenize every chunk's content, a much
-    heavier operation.
+    **`df` is keyed by dimension, not by term; settled in step 4.3** (P18), on three
+    measurements. The map has a hard ceiling of 65,536 entries, so it can never approach
+    the value limit and R7's sharding guardrail below is unreachable in practice; a rebuild
+    is an aggregation over stored vectors rather than a re-tokenization of every chunk;
+    and, decisively, it is the more *correct* denominator. The document side sums
+    colliding terms into one dimension, so a match there cannot tell them apart, and
+    keying `df` by term would hand a rare term's high IDF to a dimension a common term
+    also occupies. Measured: `stats` (df 1,082) shares a bucket with `present` (df 78), and
+    58% of terms collide with something at corpus scale.
 
-    Whether `df` is ultimately keyed by term or by dimension is settled in step 4.3, with
-    the encoder and a measurement of what hash collisions cost IDF; the store is agnostic
-    and counts whatever keys the extractor yields.
+    The store stays agnostic: it counts whatever keys the extractor yields, so a future
+    encoder can change its mind without touching the CAS and rebuild machinery.
     """
     vector = chunk.get("sparse_vector")
     if not vector or len(vector) != 2:
