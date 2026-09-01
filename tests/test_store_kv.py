@@ -286,3 +286,110 @@ async def test_batches_are_safe_to_run_concurrently(store, collection):
     assert sum(len(r.skipped) for r in results) == 60
     assert all(r.ok for r in results)
     assert len(await store.scan_file_chunk_keys(collection, "shared.go")) == 30
+
+
+# -- read-your-own-writes for the prefix scan (P3, P-INV-9) ----------------------------
+
+
+async def test_a_scan_asks_to_be_consistent_with_our_own_writes(store, collection,
+                                                                monkeypatch):
+    """A KV range scan runs against a *persisted* snapshot, so by default it can miss a
+    document written moments ago; that is why `ScanOptions` carries `consistent_with`.
+    Seen once in 3.2: a scan of 200 just-inserted keys returned 197 while the suite was
+    writing.
+
+    P3 makes the scan the authority on what a file owns. Silent under-reporting would make
+    the reconcile re-embed existing chunks and make `rebuild()` (P13's exact repair)
+    produce wrong counts.
+
+    Asserted on the scan's options, not a document count: the under-report needs a
+    backed-up disk queue, and on an idle single node counting passes either way (and did),
+    hence a white-box test.
+    """
+    key, document = chunk_doc("a.go", "one")
+    await store.insert_many(collection, {key: document})
+
+    handle = await store.collection(collection)
+    captured = {}
+    real_scan = handle.scan
+
+    def capturing_scan(scan_type, options):
+        captured["options"] = dict(options)
+        return real_scan(scan_type, options)
+
+    monkeypatch.setattr(handle, "scan", capturing_scan)
+    assert await store.scan_file_chunk_keys(collection, "a.go") == [key]
+
+    state = captured["options"].get("consistent_with")
+    assert state is not None, "the scan must wait for what we just wrote"
+    assert len(state._sv) > 0, "and the state must actually carry tokens"
+
+
+async def test_a_scan_that_opts_out_sends_no_mutation_state(store, collection,
+                                                            monkeypatch):
+    """Waiting on persistence costs latency, so a caller that can tolerate lag says so
+    explicitly rather than by accident."""
+    key, document = chunk_doc("a.go", "one")
+    await store.insert_many(collection, {key: document})
+
+    handle = await store.collection(collection)
+    captured = {}
+    real_scan = handle.scan
+
+    def capturing_scan(scan_type, options):
+        captured["options"] = dict(options)
+        return real_scan(scan_type, options)
+
+    monkeypatch.setattr(handle, "scan", capturing_scan)
+    await store.scan_file_chunk_keys(collection, "a.go", consistent_with=None)
+
+    assert "consistent_with" not in captured["options"]
+
+
+async def test_a_scan_still_returns_everything_that_was_just_written(store, collection):
+    """The black-box half: whatever the mechanism, the count has to be right."""
+    documents = {}
+    for i in range(300):
+        key, document = chunk_doc("wide.go", f"body-{i}")
+        documents[key] = document
+
+    result = await store.insert_many(collection, documents)
+    assert len(result.stored) == 300
+    assert len(await store.scan_file_chunk_keys(collection, "wide.go")) == 300
+
+
+async def test_writes_are_remembered_so_the_scan_can_ask_for_them(store, collection):
+    assert store.mutation_state(collection) is None, "nothing written yet"
+
+    key, document = chunk_doc("a.go", "one")
+    await store.insert_many(collection, {key: document})
+
+    assert store.mutation_state(collection) is not None
+
+
+async def test_only_the_newest_token_per_partition_is_kept(store, collection):
+    """`MutationState` holds a plain set, so handing it every write would grow without
+    limit for the life of the server. One token per partition bounds it at the bucket's
+    1,024 vbuckets however long a sync runs."""
+    for round_number in range(4):
+        documents = {}
+        for i in range(50):
+            key, document = chunk_doc("churn.go", f"round-{round_number}-body-{i}")
+            documents[key] = document
+        await store.insert_many(collection, documents)
+
+    tracked = store._mutations[collection]
+    assert 0 < len(tracked) <= 1024
+    assert all(partition == token.partition_id for partition, token in tracked.items())
+
+
+async def test_dropping_a_collection_forgets_what_we_wrote_to_it(store, temp_collection_name):
+    """Tokens name sequence numbers in a vbucket; a recreated collection's are unrelated,
+    and asking a scan to wait for them would wait for something that will never arrive."""
+    await store.create_collection(temp_collection_name)
+    key, document = chunk_doc("a.go", "one")
+    await store.insert_many(temp_collection_name, {key: document})
+    assert store.mutation_state(temp_collection_name) is not None
+
+    await store.drop_collection(temp_collection_name)
+    assert store.mutation_state(temp_collection_name) is None

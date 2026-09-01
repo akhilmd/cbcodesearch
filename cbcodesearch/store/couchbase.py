@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import socket
 import uuid
 from collections.abc import Iterable, Mapping
@@ -52,6 +53,27 @@ CREATE_POLL_INTERVAL = 0.25
 #: past 8; 32 sits mid-plateau for all three. KV is not the bottleneck: 130k chunks is
 #: ~22 s of insert time against ~45 min of embedding, so this is not worth tuning further.
 KV_CONCURRENCY = 32
+
+#: A KV range scan can refuse to start on a collection the management API has already
+#: acknowledged, because the KV nodes have not yet caught up with the new manifest.
+#: Measured in 3.2: roughly one run in three of the statistics suite hit it, on whichever
+#: rebuild test ran first after a `create_collection`. Six attempts over a capped
+#: half-second is far longer than propagation takes and still bounded, so a broken cluster
+#: fails rather than hangs.
+SCAN_START_ATTEMPTS = 6
+SCAN_BACKOFF_BASE_SECONDS = 0.02
+SCAN_BACKOFF_CAP_SECONDS = 0.5
+
+
+#: Distinguishes "use what this process has written" from an explicit `None`, which
+#: means "no consistency requirement".
+_TRACKED = object()
+
+
+def _scan_backoff(attempt: int) -> float:
+    """Full-jitter backoff, the same shape the statistics CAS loop uses."""
+    ceiling = min(SCAN_BACKOFF_CAP_SECONDS, SCAN_BACKOFF_BASE_SECONDS * 2 ** attempt)
+    return random.uniform(0, ceiling)
 
 
 def timeout_exceptions() -> tuple[type[Exception], ...]:
@@ -169,6 +191,9 @@ class CouchbaseStore:
         self._known: set[str] = set()
         #: Cached KV handles; the SDK builds a new one per call (see `collection`).
         self._handles: dict[str, Any] = {}
+        #: collection -> partition id -> newest mutation token this process wrote there,
+        #: so a prefix scan can be made consistent with our own writes.
+        self._mutations: dict[str, dict[int, Any]] = {}
 
     # -- lifecycle ---------------------------------------------------------------------
 
@@ -200,6 +225,7 @@ class CouchbaseStore:
         cluster, self._cluster, self._bucket = self._cluster, None, None
         self._known.clear()
         self._handles.clear()
+        self._mutations.clear()
         if cluster is not None:
             close = getattr(cluster, "close", None)
             if close:
@@ -319,6 +345,7 @@ class CouchbaseStore:
 
         self._known.discard(name)
         self._handles.pop(name, None)
+        self._mutations.pop(name, None)
         try:
             await self.bucket.collections().drop_collection(self.settings.scope, name)
         except (CollectionNotFoundException, ScopeNotFoundException):
@@ -440,7 +467,53 @@ class CouchbaseStore:
                     return await self.translate_timeout(collection_name, exc)
 
         outcomes = await asyncio.gather(*(one(key) for key in keys))
+        self._record_mutations(collection_name, outcomes)
         return dict(zip(keys, outcomes, strict=True))
+
+    # -- read-your-own-writes for the prefix scan --------------------------------------
+
+    def _record_mutations(self, collection_name: str, outcomes: Iterable[Any]) -> None:
+        """Remember the newest sequence number seen per partition.
+
+        A KV range scan is **not** read-your-own-writes by default: it runs against a
+        persisted snapshot, so a just-written document can be missing. That is why
+        `ScanOptions` has `consistent_with`. Under load it bites: a scan of 200 documents
+        inserted a moment earlier returned 197 (3.2, while the rest of the suite was
+        writing).
+
+        The highest token per partition bounds this at the bucket's 1,024 vbuckets however
+        long the process runs; `MutationState` holds a plain `set`, so handing it every
+        write would grow without limit.
+        """
+        tracked = self._mutations.setdefault(collection_name, {})
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                continue
+            getter = getattr(outcome, "mutation_token", None)
+            token = getter() if callable(getter) else None
+            if token is None:
+                continue
+            known = tracked.get(token.partition_id)
+            if known is None or token.sequence_number > known.sequence_number:
+                tracked[token.partition_id] = token
+
+    def mutation_state(self, collection_name: str):
+        """What this process has written to a collection, for `consistent_with`.
+
+        Only this process's writes; another server's are not here and need not be. The sync
+        lease (§6.2) means one server mutates a codebase at a time, and a scan that lags
+        another machine's write is a churn question, not a correctness one.
+        """
+        tracked = self._mutations.get(collection_name)
+        if not tracked:
+            return None
+
+        from couchbase.mutation_state import MutationState
+
+        state = MutationState()
+        for token in tracked.values():
+            state.add_mutation_token(token)
+        return state
 
     async def insert_many(self, collection_name: str, documents: Mapping[str, dict],
                           concurrency: int = KV_CONCURRENCY) -> BatchResult:
@@ -595,38 +668,69 @@ class CouchbaseStore:
 
     # -- prefix scan: the authority on what a file owns (P-INV-9, P3) ------------------
 
-    async def scan_keys(self, collection_name: str, prefix: str) -> list[str]:
+    async def scan_keys(self, collection_name: str, prefix: str, *,
+                        consistent_with: Any = _TRACKED) -> list[str]:
         """Every key under `prefix`, ids only.
 
-        Not a secondary index (P-INV-9): a stale index read during a delete strands orphaned
-        chunks permanently, because nothing will ever list them again. The KV scan reads the
-        current state of the data itself.
+        **Not a secondary index** (P-INV-9): a stale index read during a delete strands
+        orphaned chunks permanently, since nothing will list them again. The KV scan reads
+        the data itself.
 
-        Cost (findings 0.9b): ~60 ms fixed (keys hash-distribute, so every scan fans out
-        over all 1,024 vbuckets) plus ~0.15 ms/key. Fine per changed file; a sync touching
-        hundreds of files should scan the whole collection once instead.
+        **Not automatically read-your-own-writes either.** The scan runs against a
+        persisted snapshot and can miss a document written moments ago (measured in 3.2:
+        197 of 200 just-inserted keys, under load). Every batch write records its mutation
+        tokens and the scan is made `consistent_with` them, so the authority claim holds
+        for this process's own writes, which the reconcile depends on. Pass
+        `consistent_with=None` to opt out where lag is acceptable.
+
+        Cost (findings 0.9b): ~60 ms fixed (every scan fans out over all 1,024 vbuckets)
+        plus ~0.15 ms/key. Fine per changed file; a sync touching hundreds of files should
+        scan the whole collection once instead.
         """
+        from couchbase.exceptions import UnsuccessfulOperationException
         from couchbase.kv_range_scan import PrefixScan
         from couchbase.options import ScanOptions
 
         collection = await self.collection(collection_name)
-        try:
-            scan = collection.scan(PrefixScan(prefix), ScanOptions(ids_only=True))
-            return [result.id async for result in scan]
-        except Exception as exc:
-            raise await self.translate_timeout(collection_name, exc) from exc
+        state = self.mutation_state(collection_name) if consistent_with is _TRACKED \
+            else consistent_with
+        options = (ScanOptions(ids_only=True) if state is None
+                   else ScanOptions(ids_only=True, consistent_with=state))
 
-    async def scan_file_chunk_keys(self, collection_name: str, relative_path: str) -> list[str]:
+        for attempt in range(SCAN_START_ATTEMPTS):
+            try:
+                scan = collection.scan(PrefixScan(prefix), options)
+                return [result.id async for result in scan]
+            except UnsuccessfulOperationException as exc:
+                # "Unable to start scan operation": the collection exists but the KV nodes
+                # have not caught up with the manifest that created it. Every first index
+                # does create → insert → scan, so this is the common path, and the scan is
+                # P3's authority: failing here would abort an index of a brand-new codebase
+                # perhaps one run in five.
+                if attempt == SCAN_START_ATTEMPTS - 1:
+                    raise StoreError(
+                        f"could not start a range scan on {collection_name} after "
+                        f"{SCAN_START_ATTEMPTS} attempts: {exc}") from exc
+                await asyncio.sleep(_scan_backoff(attempt))
+            except Exception as exc:
+                raise await self.translate_timeout(collection_name, exc) from exc
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def scan_file_chunk_keys(self, collection_name: str, relative_path: str, *,
+                                   consistent_with: Any = _TRACKED) -> list[str]:
         """The chunks Couchbase actually holds for one file: the reconcile's authority."""
-        return await self.scan_keys(collection_name, k.chunk_key_prefix(relative_path))
+        return await self.scan_keys(collection_name, k.chunk_key_prefix(relative_path),
+                                    consistent_with=consistent_with)
 
-    async def scan_all_chunk_keys(self, collection_name: str) -> list[str]:
+    async def scan_all_chunk_keys(self, collection_name: str, *,
+                                  consistent_with: Any = _TRACKED) -> list[str]:
         """Every chunk key in the collection, in one scan.
 
         The batched alternative to per-file scans when a sync touches many files: one fixed
         ~60 ms cost instead of one per file.
         """
-        return await self.scan_keys(collection_name, k.CHUNK_PREFIX)
+        return await self.scan_keys(collection_name, k.CHUNK_PREFIX,
+                                    consistent_with=consistent_with)
 
     async def query(self, statement: str, **options: Any) -> list[Any]:
         from couchbase.options import QueryOptions
