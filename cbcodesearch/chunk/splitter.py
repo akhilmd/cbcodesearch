@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from typing import Any
 
 from .fallback import DEFAULT_MAX_CHARS, line_windows
 from .languages import LanguageRules, get_parser, language_for, rules_for
@@ -44,6 +45,10 @@ _NAME_NODE_SUFFIXES = ("identifier", "name", "word")
 #: not being documented by it. One blank line is a common house style; three means the
 #: comment belongs to the section, not the function.
 MAX_DOC_GAP_LINES = 1
+
+#: How far to walk down a construct too big for one chunk. Deep enough for
+#: class -> body -> method, shallow enough that a pathological tree cannot spin.
+MAX_DESCENT_DEPTH = 6
 
 
 @dataclass
@@ -166,7 +171,7 @@ def split(relative_path: str, content: str, *,
     if root.end_point[0] < len(lines) - 1 and content[root.end_byte:].strip() != "":
         return _fallback(lines, stats, "incomplete-parse", max_chars)
 
-    units = _units_from_tree(root, lines, rules)
+    units = _units_from_tree(root, lines, rules, max_chars)
     if not units:
         return _fallback(lines, stats, "no-top-level-nodes", max_chars)
 
@@ -211,7 +216,8 @@ def count_error_nodes(root) -> int:
     return found
 
 
-def _units_from_tree(root, lines: list[str], rules: LanguageRules) -> list[Unit]:
+def _units_from_tree(root, lines: list[str], rules: LanguageRules,
+                     max_chars: int) -> list[Unit]:
     """Top-level children into units, tiling the file exactly.
 
     Each unit is stretched back to the line after its predecessor ends, so blank lines,
@@ -221,6 +227,7 @@ def _units_from_tree(root, lines: list[str], rules: LanguageRules) -> list[Unit]
     spans = _top_level_spans(root, rules)
     if not spans:
         return []
+    spans = _break_up_oversized(spans, rules, lines, max_chars)
 
     units: list[Unit] = []
     cursor = 1
@@ -270,6 +277,8 @@ class _Span:
     node_type: str | None
     kind: str
     doc_lines: int
+    #: The node behind it, kept so a span larger than the budget can be broken up.
+    node: Any = None
 
 
 def _top_level_spans(root, rules: LanguageRules) -> list[_Span]:
@@ -315,7 +324,7 @@ def _top_level_spans(root, rules: LanguageRules) -> list[_Span]:
                 hold_becomes_other()
             flush_other()
             spans.append(_Span(start, _end_line(node), symbol_name(node, rules),
-                               node.type, "symbol", doc_lines))
+                               node.type, "symbol", doc_lines, node))
             continue
 
         hold_becomes_other()
@@ -339,6 +348,127 @@ def _end_line(node) -> int:
     if node.end_point[1] == 0 and row > node.start_point[0]:
         row -= 1
     return row + 1
+
+
+def _span_chars(span: _Span, lines: list[str]) -> int:
+    return sum(len(line) + 1 for line in lines[span.start_line - 1:span.end_line])
+
+
+def _break_up_oversized(spans: list[_Span], rules: LanguageRules, lines: list[str],
+                        max_chars: int) -> list[_Span]:
+    """Split a construct larger than the budget into runs of its own children.
+
+    **Siblings are packed, never recursed to leaves.** Descending until each statement
+    stands alone turns one large function into thousands of one-line fragments: they crowd
+    the top-10, cost an embedding each, and none of them carries enough of its neighbours
+    to answer anything. Here adjacent children accumulate up to the budget and are emitted
+    whole, so the smallest output is a *group* of siblings.
+
+    Descent continues only into a single child still too big on its own, which walks a
+    class down to its methods without flattening the methods themselves.
+    """
+    out: list[_Span] = []
+    for span in spans:
+        if span.node is None or _span_chars(span, lines) <= max_chars:
+            out.append(span)
+            continue
+        pieces = _pack_children(span, rules, lines, max_chars, depth=0)
+        out.extend(pieces or [span])
+    return out
+
+
+def _pack_children(span: _Span, rules: LanguageRules, lines: list[str],
+                   max_chars: int, depth: int) -> list[_Span]:
+    """Runs of `span`'s named children, each run at most `max_chars` where it can be.
+
+    Returns spans in order, the last ending exactly where `span` ended. An empty list
+    means "this cannot usefully be broken up" (a leaf larger than the budget, or the depth
+    limit); the caller then keeps the span whole rather than losing it.
+    """
+    if depth >= MAX_DESCENT_DEPTH or span.node is None:
+        return []
+
+    children = list(span.node.named_children)
+    if not children:
+        return []
+
+    if len(children) == 1:
+        # A single child means descending here would re-wrap the same lines. Step through
+        # the wrapper: a class is `class_specifier` -> `field_declaration_list` -> methods,
+        # and stopping at the first level would produce nothing smaller.
+        inner = _node_span(span, children[0], children[0], span.start_line)
+        if _span_chars(inner, lines) <= max_chars:
+            return []
+        deeper = _pack_children(inner, rules, lines, max_chars, depth + 1)
+        return _stretch_to(deeper, span) if deeper else []
+
+    runs: list[list[Any]] = []
+    current: list[Any] = []
+    for child in children:
+        if current and _chars_spanning(current[0], child, lines) > max_chars:
+            runs.append(current)
+            current = []
+        current.append(child)
+    if current:
+        runs.append(current)
+
+    out: list[_Span] = []
+    for run in runs:
+        piece = _node_span(span, run[0], run[-1], span.start_line if not out else None)
+        if len(run) == 1 and _span_chars(piece, lines) > max_chars:
+            # One child, still too big: this recursion walks a class down to a method and a
+            # huge method down to its statements. Without it a single oversized child ends
+            # the descent and ~5% of units come back over budget (the first version did).
+            deeper = _pack_children(piece, rules, lines, max_chars, depth + 1)
+            out.extend(_stretch_to(deeper, piece) if deeper else [piece])
+        else:
+            out.append(piece)
+    return _stretch_to(out, span)
+
+
+def _node_span(parent: _Span, first, last, start_line: int | None) -> _Span:
+    """A span covering `first`..`last`, inheriting the parent's identity."""
+    return _Span(
+        start_line=start_line if start_line is not None else first.start_point[0] + 1,
+        end_line=_end_line(last),
+        symbol=parent.symbol,
+        node_type=first.type,
+        kind=parent.kind,
+        doc_lines=0,
+        node=first if first is last else None,
+    )
+
+
+def _chars_spanning(first, last, lines: list[str]) -> int:
+    return sum(len(line) + 1
+               for line in lines[first.start_point[0]:_end_line(last)])
+
+
+def _stretch_to(pieces: list[_Span], span: _Span) -> list[_Span]:
+    """Make the pieces cover exactly what `span` covered.
+
+    A node's children do not reach its closing brace, and the first child starts after
+    its header. Left alone those lines would fall outside every piece. The downstream
+    tiling enforcement would repair the hole silently, but by attaching the lines to
+    whatever came next, which is the wrong construct.
+    """
+    if not pieces:
+        return pieces
+    pieces[0] = _replace_span(pieces[0], start_line=span.start_line,
+                              doc_lines=span.doc_lines)
+    pieces[-1] = _replace_span(pieces[-1], end_line=max(pieces[-1].end_line,
+                                                        span.end_line))
+    return pieces
+
+
+def _replace_span(span: _Span, **changes) -> _Span:
+    values = {
+        "start_line": span.start_line, "end_line": span.end_line, "symbol": span.symbol,
+        "node_type": span.node_type, "kind": span.kind, "doc_lines": span.doc_lines,
+        "node": span.node,
+    }
+    values.update(changes)
+    return _Span(**values)
 
 
 def _line_gap(earlier, later) -> int:
