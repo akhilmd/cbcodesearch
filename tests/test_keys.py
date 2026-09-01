@@ -7,6 +7,7 @@ narrows the hash until they do happen and asserts what goes wrong; that is what 
 from __future__ import annotations
 
 import unicodedata
+from pathlib import Path
 
 import pytest
 
@@ -135,6 +136,69 @@ def test_different_roots_get_different_collections(tmp_path):
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
     assert k.collection_name(tmp_path / "a") != k.collection_name(tmp_path / "b")
+
+
+# -- collection identity is (machine, physical codebase) --------------------------------
+
+
+def test_a_full_copy_elsewhere_is_a_different_codebase(tmp_path):
+    """The user's model: each physical codebase on the filesystem is its own collection, so
+    a second checkout or a copy is indexed separately rather than fighting over one."""
+    import shutil
+
+    original = tmp_path / "repo"
+    (original / "pkg").mkdir(parents=True)
+    (original / "pkg" / "a.go").write_text("package pkg\n")
+    copy = tmp_path / "elsewhere" / "repo"
+    copy.parent.mkdir()
+    shutil.copytree(original, copy)
+
+    assert k.collection_name(original) != k.collection_name(copy)
+
+
+def test_every_session_on_one_tree_shares_one_collection(tmp_path):
+    """Many Claude Code windows, many MCP servers, one physical codebase: they must all
+    land on the same collection, which is what the concurrency design assumes."""
+    (tmp_path / "repo").mkdir()
+    names = {k.collection_name(spelling) for spelling in (
+        tmp_path / "repo",
+        str(tmp_path / "repo") + "/",
+        str(tmp_path / "repo") + "/./",
+        Path(str(tmp_path / "repo")),
+    )}
+    assert len(names) == 1
+
+
+def test_two_machines_never_share_a_collection(tmp_path):
+    """A path is only unique within one filesystem. Two laptops with the same absolute
+    path, pointed at one cluster, would otherwise collapse into one collection and their
+    syncs would delete each other's chunks on every pass (user decision, 2026-09-01)."""
+    (tmp_path / "repo").mkdir()
+    here = k.collection_name(tmp_path / "repo")
+    there = k.collection_name(tmp_path / "repo", machine="some-other-machine")
+    assert here != there
+
+
+def test_machine_identity_is_stable_within_a_process():
+    """It is read once and cached: a value that changed mid-run would move the collection
+    under a live sync."""
+    assert k.machine_identity() == k.machine_identity()
+    assert k.machine_identity()
+
+
+def test_machine_identity_prefers_a_stable_id_over_the_hostname():
+    """Hostnames move (renaming a Mac, a DHCP/VPN change). If identity followed the
+    hostname, that would silently orphan the whole index and re-embed from scratch, with no
+    error to explain it. Prefer /etc/machine-id or the hardware UUID."""
+    import platform
+    import socket
+
+    identity = k.machine_identity()
+    stable_source_available = (
+        Path("/etc/machine-id").is_file() or platform.system() == "Darwin")
+    if stable_source_available:
+        assert identity != socket.gethostname(), (
+            "a stable machine identifier was available but the hostname was used")
 
 
 # -- P1: what a path-hash collision actually costs --------------------------------------

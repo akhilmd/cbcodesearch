@@ -19,6 +19,7 @@ asserts that every reserved field name we write is in that list.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -224,6 +225,13 @@ class Meta:
     schema_version: int = SCHEMA_VERSION
     created_at: str = ""
     created_by: str = ""
+    #: Which machine this collection belongs to. Not part of the fingerprint (it does not
+    #: change what a vector means) but part of collection identity, so recording it makes
+    #: "whose collection is this?" answerable from the bucket alone. The identity is hashed
+    #: rather than stored: it is a stable device identifier, and the hostname beside it is
+    #: the part a human needs.
+    machine: str = ""
+    hostname: str = ""
 
     def __post_init__(self) -> None:
         self.created_at = self.created_at or utc_now()
@@ -231,14 +239,21 @@ class Meta:
     @classmethod
     def from_settings(cls, settings: Settings, codebase_path: str, dimension: int | None = None,
                       created_by: str = "") -> Meta:
+        import socket
+
+        from .keys import HASH_HEX, machine_identity, nfc
+
         payload = settings.meta_payload(dimension)
+        machine = hashlib.sha256(machine_identity().encode("utf-8")).hexdigest()[:HASH_HEX]
         return cls(
-            codebase_path=codebase_path,
+            codebase_path=nfc(codebase_path),
             embedding=payload["embedding"],
             chunking=payload["chunking"],
             sparse=payload["sparse"],
             fingerprint=fingerprint_of(payload),
             created_by=created_by,
+            machine=machine,
+            hostname=socket.gethostname(),
         )
 
     def comparability_payload(self) -> dict[str, Any]:
@@ -253,6 +268,8 @@ class Meta:
             "codebasePath": self.codebase_path,
             "createdAt": self.created_at,
             "createdBy": self.created_by,
+            "machine": self.machine,
+            "hostname": self.hostname,
             "embedding": self.embedding,
             "chunking": self.chunking,
             "sparse": self.sparse,
@@ -270,6 +287,8 @@ class Meta:
             schema_version=document.get("schemaVersion", 0),
             created_at=document.get("createdAt", ""),
             created_by=document.get("createdBy", ""),
+            machine=document.get("machine", ""),
+            hostname=document.get("hostname", ""),
         )
 
 

@@ -13,28 +13,37 @@ Three decisions are load-bearing:
 
 **P1: 64-bit path hashes, not 32.** At monorepo scale (~102k files) a 32-bit path hash
 collides with ~70% probability, and a collision is not cosmetic: two files share the
-`c::<ph16>::` prefix, so the per-file prefix scan that is the *authority* on "which
-chunks belong to this file" (P3) returns both files' chunks and the reconcile diff
-deletes the other file's data. 64 bits makes it a non-event.
+`c::<ph16>::` prefix, so the per-file prefix scan that is the authority on which chunks
+belong to a file (P3) returns both files' chunks and the reconcile diff deletes the other
+file's data. 64 bits makes it a non-event.
 
 **P2: chunk identity is `(relativePath, content)`, never line numbers.** That makes "is
 this chunk already stored?" a KV lookup, and an edit at the top of a file a no-op for
-every chunk below it. Line numbers live inside the document as display metadata
-(updated by retag, P10); moving them does not change identity.
+every chunk below it. Line numbers live inside the document as display metadata (updated
+by retag, P10); moving them does not change identity.
 
-**§8.8: normalize to NFC before hashing.** macOS returns NFD filenames while a Linux
-checkout gives NFC, so without this the *same* file hashes to two keys on two machines
+**§8.8: normalize to NFC before hashing.** macOS hands back NFD filenames and a Linux
+checkout gives NFC, so without this the same file hashes to two keys on two machines
 sharing one cluster, and every chunk is stored twice.
 
 Case is preserved and significant: `Foo.go` and `foo.go` hash differently. On a
-case-insensitive filesystem they may be one file; not storing it twice is the *walker's*
-job (it resolves each path and de-duplicates by identity). Keys must not guess, because a
+case-insensitive filesystem they may be one file, and not storing it twice is the walker's
+job (it resolves each path and de-duplicates by identity). Keys must not guess: a
 case-folding key would make identity depend on which machine wrote it.
+
+**Collection identity is (machine, realpath).** One physical codebase is one collection,
+shared by every session and MCP server looking at the same tree; a copy of that tree
+elsewhere is a different codebase with its own. The machine component exists because a
+path is only unique within one filesystem; see `machine_identity`.
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import platform
+import socket
+import subprocess
 import unicodedata
 from pathlib import Path, PurePosixPath
 
@@ -88,9 +97,59 @@ def resolve_root(root: str | Path) -> Path:
     return Path(nfc(str(Path(root).expanduser().resolve())))
 
 
-def collection_name(root: str | Path, *, hex_len: int = HASH_HEX) -> str:
-    """`code_<16 hex of sha256(realpath(root))>`."""
-    return COLLECTION_PREFIX + _digest(str(resolve_root(root)).encode("utf-8"), hex_len=hex_len)
+@functools.cache
+def machine_identity() -> str:
+    """Which machine this is: part of collection identity (user decision, 2026-09-01).
+
+    A path is only unique within a filesystem. Two laptops sharing one cluster can hold
+    different trees at the same absolute path; without a machine component they collapse
+    into one collection and their syncs fight, each deleting the other's chunks and
+    re-embedding its own. Content addressing means nothing is corrupted, but it wastes an
+    embedding run per sync and results reflect whoever synced last.
+
+    A stable identifier is preferred over the hostname, because hostnames move: renaming a
+    Mac, or a DHCP/VPN change, would otherwise orphan the whole index and trigger a silent
+    full re-embed.
+
+    1. `/etc/machine-id`: Linux and most containers, stable across renames.
+    2. `IOPlatformUUID`: macOS, tied to the hardware (~19 ms, read once per process).
+    3. the hostname: last resort, and the case the volatility warning is about.
+    """
+    try:
+        machine_id = Path("/etc/machine-id").read_text().strip()
+        if machine_id:
+            return machine_id
+    except OSError:
+        pass
+
+    if platform.system() == "Darwin":
+        try:
+            output = subprocess.run(
+                ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                capture_output=True, text=True, timeout=5, check=False).stdout
+            for line in output.splitlines():
+                if "IOPlatformUUID" in line and '"' in line:
+                    value = line.split('"')[-2].strip()
+                    if value:
+                        return value
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    return socket.gethostname()
+
+
+def collection_name(root: str | Path, *, machine: str | None = None,
+                    hex_len: int = HASH_HEX) -> str:
+    """`code_<16 hex of sha256(machine | realpath(root))>`.
+
+    The machine component means one physical codebase maps to one collection and two
+    machines never share one; see `machine_identity`. Every session and MCP server looking
+    at the same tree on the same machine therefore reads and writes the same collection,
+    which the concurrency design (§6.1) is built around.
+    """
+    machine = machine_identity() if machine is None else machine
+    return COLLECTION_PREFIX + _digest(
+        machine.encode("utf-8"), str(resolve_root(root)).encode("utf-8"), hex_len=hex_len)
 
 
 def relative_path(root: str | Path, path: str | Path) -> str:
