@@ -21,6 +21,12 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "ruff>=0.6",
+    # Only the evaluation harness (a dev extra, spec 3.1). The brute-force scorer is the
+    # oracle the ANN path is checked against, and at corpus scale (887 queries over 7,187
+    # documents of 768 floats, 4.9 billion multiply-adds) pure Python does not finish. The
+    # pure implementation stays the definition; numpy is an accelerator, and a test asserts
+    # the two agree.
+    "numpy>=1.26",
 ]
 
 [project.scripts]
