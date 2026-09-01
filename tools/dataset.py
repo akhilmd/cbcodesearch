@@ -140,13 +140,43 @@ async def clean(store: CouchbaseStore, *, yes: bool) -> None:
         print(f"  dropped {name}")
 
 
-async def list_state(store: CouchbaseStore) -> None:
-    print("datasets on disk:")
-    for path in sorted(DATASETS.glob("*.jsonl.gz")):
+def dumped_meta(path: Path) -> dict | None:
+    """The `__meta__` document of a dump. Keys are dumped sorted and `__meta__` sorts
+    before every chunk and manifest key, so it is within the first rows; scan a few lines
+    rather than assume line 2, so a dump without one degrades to None."""
+    with gzip.open(path, "rt", encoding="utf-8") as source:
+        source.readline()
+        for _ in range(5):
+            line = source.readline()
+            if not line:
+                break
+            row = json.loads(line)
+            if row.get("doc", {}).get("type") == "meta":
+                return row["doc"]
+    return None
+
+
+async def list_state(store: CouchbaseStore, directory: Path, settings) -> None:
+    from cbcodesearch.config import diff_payloads
+
+    print(f"datasets in {directory}:")
+    for path in sorted(directory.glob("*.jsonl.gz")):
         with gzip.open(path, "rt", encoding="utf-8") as source:
             header = json.loads(source.readline())
-        print(f"  {path.name:>24}  {header['documents']:>6} docs  "
-              f"{header['fingerprint']}  dumped {header['dumpedAt']}")
+        line = (f"  {path.name:>24}  {header['documents']:>6} docs  "
+                f"{header['fingerprint']}  dumped {header['dumpedAt']}")
+        meta = dumped_meta(path)
+        if meta:
+            # Would loading this dump match what the pipeline would produce TODAY? The
+            # dumped dimension stands in for the probe: same model text, same vector.
+            recorded = {"embedding": meta["embedding"], "chunking": meta["chunking"],
+                        "sparse": meta["sparse"]}
+            current = settings.meta_payload(meta["embedding"].get("dimension"))
+            drift = diff_payloads(current, recorded)
+            line += ("" if not drift else
+                     "  STALE: " + ", ".join(f"{field} {theirs!r} -> {ours!r}"
+                                             for field, ours, theirs in drift))
+        print(line)
     print("collections live:")
     for name in await store.list_collections():
         if name.startswith(k.COLLECTION_PREFIX):
@@ -176,7 +206,10 @@ async def main() -> None:
     p_clean = commands.add_parser("clean", help="drop every code_*/test_* collection")
     p_clean.add_argument("--yes", action="store_true")
 
-    commands.add_parser("list", help="datasets on disk and collections live")
+    p_list = commands.add_parser("list",
+                                 help="datasets on disk and collections live")
+    p_list.add_argument("--dir", default=str(DATASETS),
+                        help="where the datasets live (default: plans/datasets)")
 
     args = parser.parse_args()
     settings = load_settings(env_file=args.env_file)
@@ -192,7 +225,7 @@ async def main() -> None:
         elif args.command == "clean":
             await clean(store, yes=args.yes)
         else:
-            await list_state(store)
+            await list_state(store, Path(args.dir).expanduser(), settings)
     finally:
         await store.close()
 
