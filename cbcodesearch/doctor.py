@@ -1,16 +1,18 @@
 """`cbcodesearch doctor`: check the stack before anything depends on it. [spec §7.2]
 
 doctor is a product feature, not a dev tool: every check here was once a debugging
-session. Its contract: **a broken stack produces one actionable line, never a
-traceback**, because the reader has just had the server fail inside an editor.
+session in a stack of moving parts. Its contract is that **a broken stack produces one
+actionable line, never a traceback**, because the reader has just had the server fail
+inside an editor and has no interest in our call stack.
 
 Everything about Couchbase is asked **of the cluster over the ordinary SDK connection**:
 version, services and ports, buckets, vector-function availability. There is no second
 address to configure: `system:nodes` reports every node's ports, so even the management
 endpoint (needed later for index-build progress) is derived rather than declared.
 
-v0 covers what Phase 1 can honestly verify. Role checks land in Phase 2 and embedding
-probes in Phase 4; those appear as `skip` rows rather than being silently omitted.
+Checks arrive as the thing they check becomes real. A check that does not exist yet
+appears as a `skip` row rather than being omitted, so a reader can tell "not checked"
+from "checked and fine". Credential roles are the remaining one.
 """
 
 from __future__ import annotations
@@ -28,11 +30,16 @@ from typing import Literal
 import httpx
 
 from .config import ENV_FILE_VAR, Settings, load_settings
+from .embed import ollama as embed
 
 log = logging.getLogger(__name__)
 
 MIN_COUCHBASE = (8, 0)
-HTTP_TIMEOUT = httpx.Timeout(5.0, connect=3.0)
+#: Read is generous because the embedding probe pays for the model load: the first embed
+#: after a cold start takes seconds, and reporting a healthy stack as broken because it was
+#: merely cold is the worst answer doctor can give. Connect stays short: a wrong
+#: `OLLAMA_HOST` should fail like the typo it is.
+HTTP_TIMEOUT = httpx.Timeout(30.0, connect=3.0)
 #: The SDK's own connect_timeout does not bound bootstrap against a dead address, so the
 #: attempt is wrapped. Long enough for a loaded cluster, short enough to stay a CLI.
 CONNECT_TIMEOUT = 6.0
@@ -317,20 +324,52 @@ async def check_ollama(settings: Settings, client: httpx.AsyncClient) -> list[Ch
                             f"{wanted} does not advertise the embedding capability"))
 
     if context:
-        # Ollama truncates silently past the context window: the vectors come back looking
-        # healthy, with the tail of every large chunk missing (findings 0.7). ~4 chars/token
-        # is crude, but the margin is 3x, so it only has to catch a configuration that is
-        # wrong by a lot.
-        estimated = settings.chunk_size // 4
+        # Past the window Ollama would truncate silently, so cbcodesearch sends `truncate: false`
+        # and skips the chunk instead (findings 0.7). Either way the content goes unindexed,
+        # so catch the configuration here. ~4 chars/token is crude, but the real margin is
+        # 3x, so it only has to catch a configuration that is wrong by a lot. Same estimate
+        # and thresholds as the embedding client, so the two never disagree.
+        estimated = (settings.chunk_size + embed.BUDGET_OVERHEAD_CHARS) // embed.CHARS_PER_TOKEN
+        detail = f"~{estimated} tokens per chunk vs {context}"
+        remedy = ("lower CBCODESEARCH_CHUNK_SIZE, or use a model with a longer context: "
+                  "oversized chunks are refused rather than embedded, so their content "
+                  "would go unindexed")
         checks.append(
-            Check("chunk fits the context window", "ok",
-                  f"~{estimated} tokens per chunk vs {context}")
-            if estimated <= context * 0.8 else
-            Check("chunk fits the context window", "warn",
-                  f"~{estimated} tokens per chunk vs {context}",
-                  "lower CBCODESEARCH_CHUNK_SIZE: past the window Ollama truncates silently, "
-                  "so the tail of every large chunk would go unindexed")
+            Check("chunk fits the context window", "ok", detail) if estimated <= context * 0.8
+            else Check("chunk fits the context window", "warn", detail, remedy)
+            if estimated <= context
+            else Check("chunk fits the context window", "fail", detail, remedy)
         )
+    return checks
+
+
+async def check_embedding(settings: Settings, client: httpx.AsyncClient) -> list[Check]:
+    """Actually embed something. [P-INV-13, spec §8.2]
+
+    Everything above this asks Ollama what it *has*; this asks it to *do the thing*. The
+    dimension it reports is the one the collection would be built on, and it is measured
+    rather than read off the metadata: a mismatch between the two otherwise surfaces much
+    later as an index that will not build.
+
+    The prefixes are reported because a model with no entry in the table is embedded
+    without any, a real quality loss that is invisible at search time.
+    """
+    embedder = embed.OllamaEmbedder(settings, client=client)
+    try:
+        info = await embedder.open()
+    except embed.EmbeddingError as exc:
+        return [Check("embedding probe", "fail", str(exc), "")]
+
+    checks = [Check("embedding probe", "ok",
+                    f"{info.dimension} dimensions from a live embedding")]
+    if info.prefixes is embed.NO_PREFIX:
+        checks.append(Check("task prefixes", "warn", f"none known for {info.model}",
+                            "cbcodesearch will embed text as written. If this model was trained "
+                            "with task prefixes, retrieval will be quietly worse than it "
+                            "should be"))
+    else:
+        checks.append(Check("task prefixes", "ok",
+                            f"{info.prefixes.document!r} / {info.prefixes.query!r}"))
     return checks
 
 
@@ -382,7 +421,12 @@ async def run_checks(
         checks, management_url = await check_couchbase(settings, probe)
         report.add(*checks)
         report.management_url = management_url
-        report.add(*await check_ollama(settings, client))
+        ollama = await check_ollama(settings, client)
+        report.add(*ollama)
+        # Only worth asking a model to embed once we know it is there. Otherwise the
+        # probe restates the failure above in less useful words.
+        if not any(check.status == "fail" for check in ollama):
+            report.add(*await check_embedding(settings, client))
     finally:
         if own_client:
             await client.aclose()
@@ -391,8 +435,6 @@ async def run_checks(
 
     report.add(
         Check("credential roles", "skip", "", "checked from Phase 2, once DDL needs them"),
-        Check("embedding dimension probe", "skip", "", "checked from Phase 4, with the "
-              "embedding client"),
     )
     report.register_line = registration_line(env_file)
     return report
@@ -428,6 +470,16 @@ def render(report: Report, settings: Settings | None = None) -> str:
 
 def main(settings: Settings | None = None, env_file: str | Path | None = None) -> int:
     settings = settings or load_settings(env_file=env_file)
-    report = asyncio.run(run_checks(settings, env_file=env_file))
+    # The report *is* doctor's output. A module logging its own progress at info (the
+    # embedding probe does) would print above it and break the one-clean-report contract,
+    # so anything below a warning is held back for the duration. Warnings and errors still
+    # come through: the reader needs those whether or not doctor noticed them.
+    quiet = logging.getLogger("cbcodesearch")
+    restore = quiet.level
+    quiet.setLevel(max(restore, logging.WARNING))
+    try:
+        report = asyncio.run(run_checks(settings, env_file=env_file))
+    finally:
+        quiet.setLevel(restore)
     print(render(report, settings))
     return 1 if report.failed else 0

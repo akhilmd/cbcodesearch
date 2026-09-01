@@ -40,10 +40,12 @@ SCHEMA_VERSION = 1
 
 EMBEDDING_PROVIDER = "Ollama"
 
-#: Per-model document/query prefixes are resolved in step 4.x, by probing the model rather
-#: than guessing at its prompt format. Until then the table does not exist, and the
-#: fingerprint says so rather than pretending to a value.
-EMBED_PREFIX_VERSION = "v0-unresolved"
+#: Per-model document/query prefixes, `embed.ollama.PREFIXES`. Resolved in step 4.1 and
+#: pinned here, checked against the configured model by a live probe rather than
+#: rediscovered per run. Bump this tag whenever an entry in that table changes: the prefix
+#: is part of what a vector means, so a changed one makes stored vectors incomparable even
+#: under the same model name.
+EMBED_PREFIX_VERSION = "v1"
 
 SPLITTER_VERSION = "ast/v1"
 

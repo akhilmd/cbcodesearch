@@ -11,6 +11,7 @@ skips when it is not up.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -81,10 +82,23 @@ class FakeProbe(ClusterProbe):
         self.closed = True
 
 
-def ollama(payload=None, status=200, exc: Exception | None = None):
+SHOW_OK = {"capabilities": ["embedding"],
+           "model_info": {"gemma3.context_length": 2048, "gemma3.embedding_length": 768}}
+
+
+def ollama(payload=None, status=200, exc: Exception | None = None, dimension=768):
+    """Answers the three endpoints doctor touches. `payload`/`status` override `/api/tags`
+    only; the probe endpoints keep working, so a test about the model list does not have
+    to describe an embedding call it does not care about."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         if exc:
             raise exc
+        if request.url.path == "/api/show":
+            return httpx.Response(200, json=SHOW_OK)
+        if request.url.path == "/api/embed":
+            texts = json.loads(request.content)["input"]
+            return httpx.Response(200, json={"embeddings": [[0.1] * dimension for _ in texts]})
         return httpx.Response(status, json=payload if payload is not None else TAGS_OK)
 
     return httpx.MockTransport(handler)
@@ -110,8 +124,10 @@ async def test_healthy_stack_passes_every_check():
         "approx_vector_distance, sparse_vector_distance, reciprocal_fusion")
     assert checks["bucket 'cbcodesearch'"].status == "ok"
     assert checks["model 'embeddinggemma'"].detail == "768 dims, 2048 token context"
+    assert checks["embedding probe"].detail == "768 dimensions from a live embedding"
+    assert checks["task prefixes"].status == "ok"
     assert [c.name for c in report.checks if c.status == "skip"] == [
-        "credential roles", "embedding dimension probe"]  # named, not silently omitted
+        "credential roles"]  # named, not silently omitted
 
 
 async def test_management_url_is_discovered_not_configured():
@@ -215,11 +231,66 @@ async def test_model_matches_with_or_without_the_latest_tag():
     assert checks["model 'embeddinggemma'"].status == "ok"
 
 
-async def test_oversized_chunks_warn_about_silent_truncation():
+async def test_a_chunk_budget_that_cannot_fit_the_context_fails():
+    """Not a warning: every chunk of that size would be refused, so the index would be
+    missing its largest content.
+
+    The probe below it is then skipped rather than repeating the complaint: the embedding
+    client refuses to open for exactly this reason, using the same estimate, so running it
+    would produce a second failing row saying the same thing. One actionable line, as
+    everywhere else in doctor.
+    """
     _, checks = await check_map(chunk_size=40000, chunk_overlap=300)
     check = checks["chunk fits the context window"]
-    assert check.status == "warn"
-    assert "truncates silently" in check.remedy and "CBCODESEARCH_CHUNK_SIZE" in check.remedy
+    assert check.status == "fail"
+    assert "CBCODESEARCH_CHUNK_SIZE" in check.remedy
+    assert "embedding probe" not in checks
+
+
+async def test_a_chunk_budget_close_to_the_context_only_warns():
+    """~1,800 tokens against a 2,048 window: it works, with less headroom than intended."""
+    _, checks = await check_map(chunk_size=7000, chunk_overlap=300)
+    assert checks["chunk fits the context window"].status == "warn"
+    assert checks["embedding probe"].status == "ok"
+
+
+async def test_a_model_with_no_known_prefixes_is_called_out():
+    """Silent quality loss otherwise: the search works, it is just worse."""
+    tags = {"models": [{"name": "brand-new-embedder:latest", "capabilities": ["embedding"],
+                        "details": {"embedding_length": 768, "context_length": 2048}}]}
+    _, checks = await check_map(transport=ollama(tags),
+                                ollama_model="brand-new-embedder")
+    assert checks["task prefixes"].status == "warn"
+    assert "quietly worse" in checks["task prefixes"].remedy
+
+
+async def test_the_probe_is_skipped_when_the_model_is_missing():
+    """Asking a model that is not there to embed only restates the failure above it."""
+    tags = {"models": [{"name": "something-else:latest"}]}
+    _, checks = await check_map(transport=ollama(tags))
+    assert checks["model 'embeddinggemma'"].status == "fail"
+    assert "embedding probe" not in checks
+
+
+def test_module_logging_does_not_print_above_the_report(monkeypatch, capsys):
+    """The report is doctor's output. The embedding probe logs its result at info, which
+    would otherwise land above the first line of a clean report."""
+    import logging
+
+    from cbcodesearch import doctor as module
+
+    seen = {}
+
+    async def fake_run_checks(*_args, **_kwargs):
+        seen["effective"] = logging.getLogger("cbcodesearch.embed.ollama").getEffectiveLevel()
+        logging.getLogger("cbcodesearch.embed.ollama").info("probed something")
+        return Report(checks=[], register_line="claude mcp add cbcodesearch")
+
+    monkeypatch.setattr(module, "run_checks", fake_run_checks)
+    logging.getLogger("cbcodesearch").setLevel(logging.INFO)
+    assert module.main(settings()) == 0
+    assert seen["effective"] >= logging.WARNING
+    assert logging.getLogger("cbcodesearch").level == logging.INFO  # restored
 
 
 # -- the registration line -------------------------------------------------------------
