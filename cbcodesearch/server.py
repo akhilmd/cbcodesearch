@@ -27,7 +27,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__, logging_setup
@@ -119,6 +119,47 @@ def _todo(tool: str) -> ToolError:
     )
 
 
+_roots_reported = False
+
+
+async def report_client_roots(context: Context) -> list[str]:
+    """Log the workspace roots the client advertises. **P15 groundwork.**
+
+    The scheduler's scope is the MCP client's roots list: in a multi-root workspace each
+    root is its own physical codebase and therefore its own collection, and the periodic
+    sync covers all of them. Before building on that, record what a real client sends: the
+    protocol says only that `roots` is an ordered array of `{uri, name}` with no notion of
+    a primary one, so "the first is the workspace root" is a client convention to be
+    measured, not assumed.
+
+    Called from a tool handler, not from the lifespan: `roots/list` is a call back to the
+    client, and the session that can make it is only reachable through a request
+    `Context`. (`MCPServer` has no `.session`; a lifespan probe would fail every time and
+    log "no roots capability", a false negative, which is worse than no probe.)
+
+    A client without the roots capability is supported; `CBCODESEARCH_ROOTS` is the documented
+    fallback.
+    """
+    global _roots_reported
+
+    try:
+        result = await context.session.list_roots()
+    except Exception as exc:  # noqa: BLE001 - no roots capability is a normal answer
+        if not _roots_reported:
+            log.info("client advertises no workspace roots (%s); "
+                     "CBCODESEARCH_ROOTS is the fallback", type(exc).__name__)
+            _roots_reported = True
+        return []
+
+    roots = [str(root.uri) for root in result.roots]
+    if not _roots_reported:
+        log.info("client workspace roots: %d, in the order sent", len(roots))
+        for position, root in enumerate(result.roots):
+            log.info("  root[%d] uri=%s name=%s", position, root.uri, root.name)
+        _roots_reported = True
+    return roots
+
+
 def build_server(settings: Settings | None = None) -> MCPServer:
     settings = settings or load_settings()
     logging_setup.set_level(settings.log_level)
@@ -173,13 +214,15 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         raise _todo("index")
 
     @server.tool(name="status", description=STATUS_DESCRIPTION)
-    async def status(codebase: str | None = None) -> str:
+    async def status(context: Context, codebase: str | None = None) -> str:
         """Report what is indexed and how far along it is.
 
         Args:
             codebase: one codebase, by absolute path. Omit to list every indexed
                 codebase.
         """
+        # P15 groundwork: record what this client advertises, once per process.
+        await report_client_roots(context)
         raise _todo("status")
 
     @server.tool(name="delete", description=DELETE_DESCRIPTION)
