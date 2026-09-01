@@ -647,6 +647,104 @@ class CouchbaseStore:
                 result.stored.append(key)
         return result
 
+    async def read_manifest(self, collection_name: str,
+                            key: str) -> tuple[dict | None, int]:
+        """`(document, cas)` for one file manifest, or `(None, 0)` when absent.
+
+        The CAS is the point (§5.2): a reconcile must still hold it when it claims the file,
+        and losing it is how a stale worker is stopped from deleting a newer worker's chunks.
+        """
+        from couchbase.exceptions import DocumentNotFoundException
+
+        collection = await self.collection(collection_name)
+        try:
+            result = await collection.get(key)
+        except DocumentNotFoundException:
+            return None, 0
+        except Exception as exc:
+            raise await self.translate_timeout(collection_name, exc) from exc
+        return result.content_as[dict], result.cas
+
+    async def write_manifest(self, collection_name: str, key: str, document: dict,
+                             cas: int) -> bool:
+        """Claim a file: `insert` when `cas` is 0, `replace`-with-CAS otherwise.
+
+        Returns False when another writer took the claim (it wrote the manifest between our
+        read and this write), which the caller must treat as "do not delete anything"
+        (§5.2, property 2). Never raises for a lost race: losing is expected on a shared
+        codebase, not an error.
+        """
+        from couchbase.exceptions import (
+            CasMismatchException,
+            DocumentExistsException,
+            DocumentNotFoundException,
+        )
+        from couchbase.options import ReplaceOptions
+
+        collection = await self.collection(collection_name)
+        try:
+            if cas == 0:
+                result = await collection.insert(key, document)
+            else:
+                result = await collection.replace(key, document, ReplaceOptions(cas=cas))
+        except (CasMismatchException, DocumentExistsException, DocumentNotFoundException):
+            return False
+        except Exception as exc:
+            raise await self.translate_timeout(collection_name, exc) from exc
+        self._record_mutations(collection_name, [result])
+        return True
+
+    async def remove_manifest(self, collection_name: str, key: str, cas: int) -> bool:
+        """CAS-guarded manifest removal, for a file that no longer exists (§5.3).
+
+        Same contract as `write_manifest`: False means another writer took the claim and
+        the caller must not proceed to delete anything.
+        """
+        from couchbase.exceptions import CasMismatchException, DocumentNotFoundException
+        from couchbase.options import RemoveOptions
+
+        collection = await self.collection(collection_name)
+        try:
+            result = await collection.remove(key, RemoveOptions(cas=cas))
+        except (CasMismatchException, DocumentNotFoundException):
+            return False
+        except Exception as exc:
+            raise await self.translate_timeout(collection_name, exc) from exc
+        self._record_mutations(collection_name, [result])
+        return True
+
+    async def lookup_chunk_meta(self, collection_name: str, keys: Iterable[str],
+                                concurrency: int = KV_CONCURRENCY) -> dict[str, dict]:
+        """`contentHash` and the display spans of surviving chunks, without their vectors.
+
+        The reconcile needs exactly these four fields to sort survivors into revector (P12)
+        and retag (P10/P11); pulling whole documents would drag a 768-float vector back per
+        chunk for four scalars.
+        """
+        import couchbase.subdocument as SD
+        from couchbase.exceptions import DocumentNotFoundException
+
+        async def lookup(collection, key: str):
+            return await collection.lookup_in(key, [
+                SD.get("contentHash"), SD.get("startLine"),
+                SD.get("endLine"), SD.get("occurrences"),
+            ])
+
+        found: dict[str, dict] = {}
+        for key, outcome in (await self._run_batch(
+                collection_name, list(keys), lookup, concurrency)).items():
+            if isinstance(outcome, DocumentNotFoundException):
+                continue
+            if isinstance(outcome, Exception):
+                raise outcome
+            found[key] = {
+                "contentHash": outcome.content_as[str](0),
+                "startLine": outcome.content_as[int](1),
+                "endLine": outcome.content_as[int](2),
+                "occurrences": outcome.content_as[list](3),
+            }
+        return found
+
     async def lookup_spans(self, collection_name: str, keys: Iterable[str],
                            concurrency: int = KV_CONCURRENCY) -> dict[str, tuple[int, int]]:
         """Read just the line spans, without pulling content or a 768-float vector back."""
