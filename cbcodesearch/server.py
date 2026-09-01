@@ -221,9 +221,15 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             codebase: one codebase, by absolute path. Omit to list every indexed
                 codebase.
         """
-        # P15 groundwork: record what this client advertises, once per process.
-        await report_client_roots(context)
-        raise _todo("status")
+        # P15 groundwork: record what this client advertises, once per process. Echoed in
+        # the reply while the tool is unimplemented: the client relays our stderr only
+        # around startup, so the measurement would otherwise be invisible.
+        roots = await report_client_roots(context)
+        observed = ("client advertises no workspace roots"
+                    if not roots else
+                    "client workspace roots, in the order sent: "
+                    + "; ".join(f"[{i}] {uri}" for i, uri in enumerate(roots)))
+        raise ToolError(f"{_todo('status').args[0]} Roots probe: {observed}.")
 
     @server.tool(name="delete", description=DELETE_DESCRIPTION)
     async def delete(codebase: str) -> str:
