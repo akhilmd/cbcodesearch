@@ -25,6 +25,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from . import keys as k
@@ -67,6 +68,16 @@ BUILD_POLL_SECONDS = 1.0
 DDL_LEASE_WAIT_SECONDS = 60.0
 
 ONLINE = "online"
+
+#: Plans this process has already asserted on, as `(collection, key)`. Process-wide rather
+#: than per `IndexManager`: the guard's cost claim (one EXPLAIN per shape per collection per
+#: process) must hold for callers that build a manager per search, as the search path does.
+_VERIFIED: set[tuple[str, str]] = set()
+
+
+def reset_plan_cache() -> None:
+    """Forget every asserted plan. For tests, and for anything that drops an index."""
+    _VERIFIED.clear()
 
 
 class IndexMissing(StoreError):
@@ -207,9 +218,6 @@ class IndexManager:
         self.store = store
         self.collection = collection
         self.codebase_path = codebase_path
-        #: Arms whose plan this process has already asserted on. One EXPLAIN per arm per
-        #: collection per process is the whole cost of the P-INV-24 guard.
-        self._verified: set[str] = set()
 
     @property
     def keyspace(self) -> str:
@@ -230,9 +238,9 @@ class IndexManager:
     async def servability(self, *, dimension: int, verify: bool = True) -> Servability:
         """Which arms are online *and* actually served by their index.
 
-        The plan assertion runs here rather than at search time so a mis-typed field or a
-        schema drift is reported as an error on the first search of a process, not absorbed
-        into a slow, silently wrong result set.
+        `verify=False` is for a caller that asserts on its own statement: the search path
+        EXPLAINs the fused statement itself (§4.8), covering both arms in the shape that
+        runs; per-arm probes on top would be two extra round trips saying less.
         """
         states = await self.states()
         arms = set()
@@ -253,18 +261,29 @@ class IndexManager:
 
     async def verify_arm(self, name: str, *, dimension: int) -> None:
         """`EXPLAIN` one arm and assert the index serves it. Cached per process."""
-        if name in self._verified:
-            return
         arm = ARMS[name]
         parameter = "$qv" if name == DENSE_INDEX else "$sq"
         # EXPLAIN never evaluates the scan, so the probe vector only has to have the right
         # shape: a zero dense vector of the declared dimension, one sparse term.
         value = [0.0] * dimension if name == DENSE_INDEX else [[0], [1.0]]
-        await self.verify_plan(arm(self.keyspace, vector=parameter, limit=1),
+        await self.verify_once(name, arm(self.keyspace, vector=parameter, limit=1),
                                expect=name, parameters={parameter[1:]: value})
-        self._verified.add(name)
 
-    async def verify_plan(self, statement: str, *, expect: str,
+    async def verify_once(self, key: str, statement: str, *,
+                          expect: str | Sequence[str],
+                          parameters: dict | None = None) -> None:
+        """`verify_plan`, but at most once per `key` per process.
+
+        The search path asserts on the statement it is about to run, not the arms standalone,
+        so the cache is keyed by the caller's name for that shape: a fused statement and a
+        degraded single-arm one are different plans.
+        """
+        if (self.collection, key) in _VERIFIED:
+            return
+        await self.verify_plan(statement, expect=expect, parameters=parameters)
+        _VERIFIED.add((self.collection, key))
+
+    async def verify_plan(self, statement: str, *, expect: str | Sequence[str],
                           parameters: dict | None = None) -> None:
         """Assert that `statement` is served by `expect` and never by a primary scan.
 
@@ -275,8 +294,9 @@ class IndexManager:
                                       named_parameters=parameters or {})
         plan = json.dumps(rows)
         problems = []
-        if expect not in plan:
-            problems.append(f"{expect} does not appear in the plan")
+        for name in (expect,) if isinstance(expect, str) else expect:
+            if name not in plan:
+                problems.append(f"{name} does not appear in the plan")
         for marker in ("PrimaryScan", "#primary"):
             if marker in plan:
                 problems.append(f"{marker} appears in the plan")
@@ -377,7 +397,10 @@ class IndexManager:
                 continue
             await self.store.query(f"DROP INDEX {name} IF EXISTS ON {self.keyspace}")
             dropped.append(name)
-        self._verified.clear()
+        # A dropped index invalidates every plan asserted against this collection: the next
+        # search must EXPLAIN again rather than trust a cache describing a vanished index.
+        for entry in [e for e in _VERIFIED if e[0] == self.collection]:
+            _VERIFIED.discard(entry)
         return dropped
 
     async def rebuild(self, *, dimension: int,

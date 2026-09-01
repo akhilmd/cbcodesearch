@@ -44,9 +44,9 @@ def test_no_arguments_defaults_to_serve():
 
 
 def test_unimplemented_commands_say_which_step_implements_them():
-    proc = run_cli("search", "anything")
+    proc = run_cli("status")
     assert proc.returncode == 2
-    assert "not implemented yet (lands in step 5.x)" in proc.stderr
+    assert "not implemented yet (lands in step 1.3)" in proc.stderr
 
 
 def test_index_against_an_unreachable_stack_is_one_line_not_a_traceback():

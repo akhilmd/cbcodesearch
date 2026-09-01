@@ -330,11 +330,14 @@ async def test_rebuild_drops_and_recreates_inside_one_lease():
 async def test_drop_leaves_nothing_verified():
     """A dropped index invalidates this process's plan assertions: the next search must
     EXPLAIN again rather than trust a cache describing an index that no longer exists."""
+    from cbcodesearch.store.indexes import _VERIFIED
+
     store = FakeStore(online())
     owner = manager(store)
     await owner.verify_arm(DENSE_INDEX, dimension=4)
+    assert ("code_x", DENSE_INDEX) in _VERIFIED
     await owner.drop()
-    assert owner._verified == set()
+    assert not [entry for entry in _VERIFIED if entry[0] == "code_x"]
 
 
 # -- the servability guard (P-INV-24) ----------------------------------------------------

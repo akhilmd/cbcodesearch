@@ -15,7 +15,6 @@ import sys
 from . import __version__, logging_setup
 
 _NOT_YET = {
-    "search": "5.x",
     "status": "1.3",
     "delete": "2.x",
     "bench": "8.x",
@@ -33,9 +32,10 @@ def index_main(codebases: list[str], settings, *, rebuild: bool = False,
                rehash: bool = False) -> int:
     """`cbcodesearch index <codebase>...`. Build an index for each codebase, in order.
 
-    Progress on one rewritten stderr line, the summary on stdout. A build takes minutes
-    to hours (measured ~7 min for plasma, ~2 h for a monorepo subset), so silence is not
-    an option: a user cannot tell a working build from a wedged one (§7.2).
+    Progress on one rewritten stderr line, the summary on stdout. A build takes minutes to
+    hours (measured ~7 min for plasma, ~2 h for a monorepo subset), so silence is not an
+    option: a user watching nothing happen cannot tell a working build from a wedged one,
+    the exact complaint §7.2 records.
 
     In order rather than at once: embedding dominates the cost, so two roots against one
     Ollama would only queue behind each other while doubling the memory the model needs
@@ -104,6 +104,61 @@ def index_main(codebases: list[str], settings, *, rebuild: bool = False,
     return 0
 
 
+def search_main(query: str, codebase: str, settings, *, limit: int = 10,
+                compact: bool = False) -> int:
+    """`cbcodesearch search <query>`. Results on stdout, one block per hit.
+
+    The only way to see a search without an MCP harness, so it prints what the tool
+    would return rather than a prettier summary: location, score, snippet.
+    """
+    import asyncio
+
+    from .embed.ollama import EmbeddingError, OllamaEmbedder
+    from .search.hybrid import search
+    from .store.couchbase import CouchbaseStore, StoreError
+
+    async def run():
+        store, embedder = CouchbaseStore(settings), OllamaEmbedder(settings)
+        await store.open()
+        try:
+            await embedder.open()
+            return await search(query, root=codebase, settings=settings, store=store,
+                                embedder=embedder, limit=limit, compact=compact)
+        finally:
+            await embedder.close()
+            await store.close()
+
+    try:
+        result = asyncio.run(run())
+    except (EmbeddingError, StoreError) as exc:
+        print(f"cbcodesearch search: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        detail = str(exc) or type(exc).__name__
+        print(f"cbcodesearch search: could not search {codebase} ({detail}). Run `cbcodesearch doctor` "
+              "to check Couchbase, Ollama and the configuration", file=sys.stderr)
+        return 1
+
+    if not result.hits:
+        print(f"no results for {query!r} in {result.codebase_path}")
+        return 0
+
+    for hit in result.hits:
+        print(f"{hit.rank}. {hit.location}  ({hit.score:.4f})")
+        for line in hit.snippet.splitlines():
+            print(f"     {line}")
+        print()
+
+    legs = "+".join(name.removeprefix("ix_") for name in result.arms)
+    trailer = f"{len(result.hits)} results, {legs} in {result.duration_ms:.0f} ms"
+    if result.degraded:
+        trailer += " (degraded: one arm)"
+    if result.last_sync_at:
+        trailer += f", last synced {result.last_sync_at}"
+    print(trailer, file=sys.stderr)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cbcodesearch",
@@ -133,6 +188,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("query")
     p_search.add_argument("--codebase")
     p_search.add_argument("--limit", type=int, default=10)
+    p_search.add_argument("--compact", action="store_true",
+                          help="locations plus one line of context, for a tight budget")
 
     p_status = sub.add_parser("status", help="show indexed codebases and their state")
     p_status.add_argument("codebase", nargs="?")
@@ -157,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     # Guard only the stdio transport: every other command legitimately writes to stdout.
     logging_setup.install(guard_stdout=(command == "serve"))
 
-    if command in ("serve", "doctor", "index"):
+    if command in ("serve", "doctor", "index", "search"):
         # Imported here, not at module scope: `--version` and `--help` must not pay for
         # the MCP SDK or the Couchbase client, nor be broken by a failure inside them.
         from .config import ValidationError_, load_settings
@@ -183,6 +240,13 @@ def main(argv: list[str] | None = None) -> int:
         if command == "index":
             return index_main(args.codebases, settings, rebuild=args.rebuild,
                               rehash=args.rehash)
+
+        if command == "search":
+            # No `--codebase` means "this codebase", the only reading that needs no
+            # registry lookup. Resolving an omitted codebase across several indexed roots
+            # is the MCP tool's problem (§7.1), not the CLI's.
+            return search_main(args.query, args.codebase or ".", settings,
+                               limit=args.limit, compact=args.compact)
 
         from .doctor import main as doctor_main
 

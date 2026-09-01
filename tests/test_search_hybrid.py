@@ -1,0 +1,493 @@
+"""The hybrid search path (spec §4.8, §8.7, step 5.2).
+
+The fake is a query service, not a mock of `search()`'s collaborators: it answers
+`system:indexes`, `EXPLAIN` and the fusion statement, so the real `IndexManager`,
+servability guard and statement builder all run. These tests therefore fail when the
+*statement* is wrong, the one place a search can be wrong unnoticed: a fused query over a
+starved arm still returns ten plausible rows.
+
+The live tests at the bottom run against the corpora the Phase 4 pipeline loaded: a fake
+cannot answer whether the engine accepts the CTE form or whether the results are any good.
+"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from cbcodesearch.config import Settings
+from cbcodesearch.embed.ollama import ModelInfo, Prefixes
+from cbcodesearch.search.hybrid import (
+    MAX_LIMIT,
+    OVERFETCH,
+    RRF_PENALTY,
+    SearchError,
+    SearchHit,
+    collapse_overlaps,
+    fusion_statement,
+    search,
+    single_arm_statement,
+    snippet_of,
+)
+from cbcodesearch.store import keys as k
+from cbcodesearch.store.couchbase import NotIndexed
+from cbcodesearch.store.indexes import ALL_INDEXES, DENSE_INDEX, ONLINE, SPARSE_INDEX
+from cbcodesearch.store.schema import Meta
+
+pytestmark = pytest.mark.usefixtures("_no_machine_variance")
+
+#: Captured before anything patches it: the live tests need the *real* machine identity,
+#: because the collection they look for was named with it.
+REAL_MACHINE_IDENTITY = k.machine_identity
+
+
+@pytest.fixture
+def _no_machine_variance(monkeypatch):
+    monkeypatch.setattr("cbcodesearch.store.keys.machine_identity", lambda: "test-machine")
+
+
+def settings(**kw) -> Settings:
+    kw.setdefault("_env_file", None)
+    return Settings(**kw)
+
+
+class FakeEmbedder:
+    def __init__(self, dimension: int = 4):
+        self.info = ModelInfo("fake-model", dimension, 2048, Prefixes("doc: ", "qry: "))
+        self.queries: list[str] = []
+
+    async def embed_query(self, text: str):
+        self.queries.append(text)
+        return [0.5] * self.info.dimension
+
+
+class FakeKV:
+    def __init__(self, documents):
+        self.documents = documents
+
+    async def get(self, key, *args, **kwargs):
+        from couchbase.exceptions import DocumentNotFoundException
+        if key not in self.documents:
+            raise DocumentNotFoundException()
+        return SimpleNamespace(content_as={dict: self.documents[key]}, cas=1)
+
+
+QUERY = "compact the log"
+
+
+def df_for(text: str, count: int = 3) -> dict[str, int]:
+    """A corpus df that has actually seen this query's terms.
+
+    Keyed by sparse *dimension*, as `__stats__` stores it (P18), which is why this helper
+    exists rather than a hand-written dict: a df of invented keys silently encodes to an
+    empty query vector, the search degrades to dense alone, and every assertion about
+    fusion quietly stops testing anything.
+    """
+    from cbcodesearch.sparse.bm25 import encode_tokens
+    from cbcodesearch.sparse.tokenizer import tokenize
+
+    return {str(index): count for index in encode_tokens(tokenize(text)).indices}
+
+
+def chunk_document(index: int, path: str = "storage/lss.go", start: int = 1,
+                   content: str = "func Compact() {}") -> dict:
+    return {"type": "chunk", "relativePath": path, "startLine": start,
+            "endLine": start + 5, "content": content, "contentHash": f"{index:064x}",
+            "language": "go", "fileExtension": ".go"}
+
+
+class FakeStore:
+    """A query service that answers index states, EXPLAIN, and the search itself."""
+
+    def __init__(self, *, rows=None, documents=None, states=None, stats=None,
+                 exists: bool = True, sync_at: str = "2026-09-01T10:00:00.000Z"):
+        self.settings = settings()
+        self.exists = exists
+        self.states = states if states is not None else {n: ONLINE for n in ALL_INDEXES}
+        self.rows = rows if rows is not None else [
+            {"id": "c::a", "score": 0.033}, {"id": "c::b", "score": 0.016}]
+        self.documents = documents if documents is not None else {
+            "c::a": chunk_document(1), "c::b": chunk_document(2, "storage/tuner.go")}
+        self.system = {
+            k.STATS_KEY: {"type": "stats", "documentCount": 100,
+                          "df": stats if stats is not None else df_for(QUERY)},
+            k.SYNC_KEY: {"type": "sync", "lastSyncAt": sync_at},
+        }
+        self.statements: list[tuple[str, dict]] = []
+        self.explained: list[str] = []
+
+    def keyspace(self, name: str) -> str:
+        return f"`cbcodesearch`.`_default`.`{name}`"
+
+    async def collection_exists(self, name, *, use_cache: bool = True) -> bool:
+        return self.exists
+
+    async def collection(self, name):
+        return FakeKV(self.system)
+
+    async def require_compatible_meta(self, collection, codebase_path, dimension=None):
+        return Meta.from_settings(self.settings, codebase_path, dimension, "test")
+
+    async def get_many(self, collection, keys, concurrency=32):
+        source = {**self.documents, **self.system}
+        return {key: source[key] for key in keys if key in source}
+
+    async def query(self, statement: str, **options):
+        parameters = options.get("named_parameters") or {}
+        if statement.startswith("SELECT name, state FROM system:indexes"):
+            return [{"name": n, "state": s} for n, s in self.states.items()]
+        if statement.startswith("EXPLAIN"):
+            self.explained.append(statement)
+            named = [n for n in (DENSE_INDEX, SPARSE_INDEX)
+                     if (n == DENSE_INDEX and "dense_vector" in statement)
+                     or (n == SPARSE_INDEX and "sparse_vector" in statement)]
+            return [{"plan": {"~children": [{"#operator": "IndexScan3", "index": n}
+                                            for n in named]}}]
+        self.statements.append((statement, parameters))
+        return list(self.rows)
+
+    @property
+    def executed(self) -> str:
+        assert len(self.statements) == 1, self.statements
+        return self.statements[0][0]
+
+    @property
+    def parameters(self) -> dict:
+        return self.statements[0][1]
+
+
+async def run(tmp_path, **kwargs):
+    store = kwargs.pop("store", None) or FakeStore()
+    embedder = kwargs.pop("embedder", None) or FakeEmbedder()
+    configured = kwargs.pop("settings", None) or settings()
+    result = await search(kwargs.pop("query", QUERY), root=tmp_path,
+                          settings=configured, store=store, embedder=embedder, **kwargs)
+    return result, store
+
+
+# -- the statement ----------------------------------------------------------------------
+
+KS = "`cbcodesearch`.`_default`.`code_x`"
+
+
+def test_the_query_vectors_are_bound_by_a_cte_and_never_inlined():
+    """P-INV-25: parameters are invisible inside fusion arms and an arm-level LET is
+    rejected, so the CTE is the only sanctioned form; inlining cost 2.7x."""
+    statement = fusion_statement(KS, limit=15, arm_k=100, weight_dense=1.0,
+                                 weight_sparse=1.0)
+    assert statement.startswith("WITH cqv AS ($qv), csq AS ($sq) ")
+    assert "cqv" in statement and "csq" in statement
+    assert "$qv" not in statement.split("SELECT f.*")[1]
+    assert len(statement) < 1000  # the inlined form was 17,672 characters
+
+
+def test_the_fusion_options_ask_for_rank_fusion_at_the_configured_weights():
+    """P-INV-19: dense cosine distance and negated BM25 dot are incomparable scales, and
+    the score-based scorers mangle negative distances, which is all our sparse arm has."""
+    statement = fusion_statement(KS, limit=15, arm_k=100, weight_dense=2.0,
+                                 weight_sparse=0.5)
+    options = json.loads(statement.split("RECIPROCAL_FUSION(", 1)[1].split(", (SELECT")[0])
+    assert options["scorer"] == "rrf"
+    assert options["limit"] == 15
+    assert options["args"] == [{"weight": 2.0, "penalty": RRF_PENALTY},
+                               {"weight": 0.5, "penalty": RRF_PENALTY}]
+
+
+def test_both_arms_are_subqueries_of_the_fusion():
+    statement = fusion_statement(KS, limit=15, arm_k=100, weight_dense=1.0,
+                                 weight_sparse=1.0)
+    assert "(SELECT RAW {\"id\": META(d).id}" in statement
+    assert "(SELECT RAW {\"id\": META(s).id}" in statement
+    assert statement.endswith(") AS f")
+
+
+def test_a_single_arm_statement_is_the_arm_itself():
+    """Fusing one list is the identity, so a degraded search has nothing to fuse."""
+    statement = single_arm_statement(KS, index=SPARSE_INDEX, limit=20)
+    assert "RECIPROCAL_FUSION" not in statement
+    assert "$sq" in statement
+
+
+# -- what search() sends ------------------------------------------------------------------
+
+
+async def test_a_search_fuses_both_arms_on_the_server(tmp_path):
+    result, store = await run(tmp_path)
+
+    assert "RECIPROCAL_FUSION" in store.executed
+    assert result.arms == (DENSE_INDEX, SPARSE_INDEX)
+    assert result.fusion == "server"
+    assert not result.degraded
+
+
+async def test_the_arms_are_asked_for_arm_k_and_the_fusion_for_limit_plus_overfetch(tmp_path):
+    """Overfetch is not a tuning knob: insert-before-delete means a fused id can name a
+    document that no longer exists, and without the surplus the search returns short."""
+    configured = settings(CBCODESEARCH_ARM_LIMIT=10)
+    _, store = await run(tmp_path, limit=10, settings=configured)
+
+    options = json.loads(store.executed.split("RECIPROCAL_FUSION(", 1)[1]
+                         .split(", (SELECT")[0])
+    assert options["limit"] == 10 + OVERFETCH
+    assert store.executed.count("LIMIT 100") == 2  # arm_k = 10 * 10
+    # P-INV-23: an arm that does not pass topNScan >= its own limit is silently starved,
+    # and CBCODESEARCH_ARM_LIMIT (the recall dial) becomes a no-op.
+    assert '"COSINE", 8, true, 100) ASC' in store.executed
+    assert "s.sparse_vector, csq, 8, 100) ASC" in store.executed
+
+
+async def test_both_query_vectors_are_sent_as_parameters(tmp_path):
+    _, store = await run(tmp_path)
+    assert sorted(store.parameters) == ["qv", "sq"]
+    assert len(store.parameters["qv"]) == 4
+    assert len(store.parameters["sq"]) == 2  # [[indices], [values]]
+
+
+async def test_a_limit_below_one_is_refused_before_the_engine_sees_it(tmp_path):
+    """The engine validates it too, but buries the message inside a generic 5010
+    "Error evaluating ExpressionScan" (findings 0.10)."""
+    with pytest.raises(SearchError) as raised:
+        await run(tmp_path, limit=0)
+    assert "at least 1" in str(raised.value)
+
+
+async def test_an_absurd_limit_is_capped(tmp_path):
+    _, store = await run(tmp_path, limit=10_000)
+    options = json.loads(store.executed.split("RECIPROCAL_FUSION(", 1)[1]
+                         .split(", (SELECT")[0])
+    assert options["limit"] == MAX_LIMIT + OVERFETCH
+
+
+async def test_the_statement_that_runs_is_the_statement_that_was_explained(tmp_path):
+    """P-INV-24: asserting on the arms standalone would not catch a fusion statement
+    that plans differently, and a wrong plan answers rather than failing."""
+    _, store = await run(tmp_path)
+    assert store.explained == ["EXPLAIN " + store.executed]
+
+
+async def test_the_plan_is_explained_once_per_process_not_once_per_search(tmp_path):
+    store = FakeStore()
+    embedder = FakeEmbedder()
+    configured = settings()
+    for _ in range(3):
+        await search(QUERY, root=tmp_path, settings=configured, store=store,
+                     embedder=embedder)
+    assert len(store.explained) == 1
+
+
+# -- degradation ---------------------------------------------------------------------------
+
+
+async def test_one_servable_index_is_a_degraded_search_not_a_failure(tmp_path):
+    store = FakeStore(states={"ix_primary": ONLINE, DENSE_INDEX: ONLINE,
+                              SPARSE_INDEX: "building"},
+                      rows=[{"id": "c::a"}, {"id": "c::b"}])
+    result, store = await run(tmp_path, store=store)
+
+    assert "RECIPROCAL_FUSION" not in store.executed
+    assert result.arms == (DENSE_INDEX,)
+    assert result.degraded
+    assert "sq" not in store.parameters
+
+
+async def test_a_degraded_search_is_scored_on_the_fusion_scale(tmp_path):
+    """So a caller comparing two searches is not comparing an RRF score with a cosine
+    distance; the numbers are exactly what fusing one list would have produced."""
+    store = FakeStore(states={"ix_primary": ONLINE, DENSE_INDEX: ONLINE},
+                      rows=[{"id": "c::a"}, {"id": "c::b"}])
+    result, _ = await run(tmp_path, store=store)
+    assert [hit.score for hit in result.hits] == [1 / RRF_PENALTY, 1 / (RRF_PENALTY + 1)]
+
+
+async def test_a_query_of_terms_the_corpus_has_never_seen_runs_dense_alone(tmp_path):
+    """An empty sparse vector matches nothing, so sending it would silently halve the
+    search rather than fail it."""
+    store = FakeStore(stats={}, rows=[{"id": "c::a"}])
+    result, store = await run(tmp_path, store=store)
+    assert result.arms == (DENSE_INDEX,)
+    assert "sparse_vector" not in store.executed
+
+
+async def test_an_unindexed_codebase_says_so(tmp_path):
+    with pytest.raises(NotIndexed):
+        await run(tmp_path, store=FakeStore(exists=False))
+
+
+async def test_no_servable_index_is_an_error_rather_than_a_full_scan(tmp_path):
+    """P-INV-6: without a servable index the query service silently does a primary scan:
+    system documents first, minutes on a real corpus."""
+    from cbcodesearch.store.indexes import IndexMissing
+
+    with pytest.raises(IndexMissing):
+        await run(tmp_path, store=FakeStore(states={"ix_primary": ONLINE}))
+
+
+# -- results ---------------------------------------------------------------------------------
+
+
+async def test_hits_are_hydrated_over_kv_and_ranked_from_one(tmp_path):
+    result, _ = await run(tmp_path)
+
+    assert [hit.rank for hit in result.hits] == [1, 2]
+    assert result.hits[0].relative_path == "storage/lss.go"
+    assert result.hits[0].location == "storage/lss.go:1-6"
+    assert result.hits[0].snippet == "func Compact() {}"
+
+
+async def test_a_fused_id_whose_document_is_gone_is_dropped_not_reported(tmp_path):
+    """Insert-before-delete (§5.2) makes this normal, not exceptional."""
+    store = FakeStore(rows=[{"id": "c::gone", "score": 0.03},
+                            {"id": "c::a", "score": 0.02}])
+    result, _ = await run(tmp_path, store=store)
+    assert [hit.chunk_id for hit in result.hits] == ["c::a"]
+    assert result.hits[0].rank == 1
+
+
+async def test_no_more_than_the_requested_number_of_hits_comes_back(tmp_path):
+    rows = [{"id": f"c::{i}", "score": 1 / (60 + i)} for i in range(20)]
+    documents = {f"c::{i}": chunk_document(i, f"pkg{i}/f.go") for i in range(20)}
+    result, _ = await run(tmp_path, limit=3, store=FakeStore(rows=rows, documents=documents))
+    assert len(result.hits) == 3
+
+
+async def test_two_hits_over_one_region_do_not_both_take_a_slot(tmp_path):
+    """Identical content collapses to one document with several occurrences (P11) and a
+    re-chunk can leave neighbours abutting, so a result set could spend two of the caller's
+    ten slots on one region."""
+    rows = [{"id": "c::a", "score": 0.03}, {"id": "c::overlap", "score": 0.02},
+            {"id": "c::b", "score": 0.01}]
+    documents = {
+        "c::a": chunk_document(1, "storage/lss.go", start=10),
+        "c::overlap": chunk_document(2, "storage/lss.go", start=12),
+        "c::b": chunk_document(3, "storage/tuner.go"),
+    }
+    result, _ = await run(tmp_path, limit=2,
+                          store=FakeStore(rows=rows, documents=documents))
+    assert [hit.chunk_id for hit in result.hits] == ["c::a", "c::b"]
+
+
+async def test_the_result_is_stamped_with_the_last_sync(tmp_path):
+    """§8.7: an agent has to be able to tell that the file it just wrote is not in here."""
+    result, _ = await run(tmp_path)
+    assert result.last_sync_at == "2026-09-01T10:00:00.000Z"
+
+
+def test_two_hits_over_one_region_collapse_to_the_better_ranked_one():
+    hits = [SearchHit(1, 0.03, "a.go", 10, 20, "go", "", "c::1"),
+            SearchHit(2, 0.02, "a.go", 15, 25, "go", "", "c::2"),
+            SearchHit(3, 0.01, "b.go", 15, 25, "go", "", "c::3")]
+    kept = collapse_overlaps(hits)
+    assert [hit.chunk_id for hit in kept] == ["c::1", "c::3"]
+
+
+def test_a_snippet_is_capped_on_lines_and_characters_and_says_it_was_cut():
+    text = "\n".join(f"line {i}" for i in range(100))
+    snippet = snippet_of(text, max_lines=5, max_chars=1000)
+    assert snippet.splitlines()[:5] == [f"line {i}" for i in range(5)]
+    assert snippet.endswith("…")
+
+    wide = "\n".join("x" * 100 for _ in range(10))
+    assert len(snippet_of(wide, max_chars=250)) < 400
+
+
+def test_a_snippet_that_fits_is_not_marked_as_cut():
+    assert snippet_of("one\ntwo") == "one\ntwo"
+
+
+def test_compact_mode_truncates_a_very_long_line():
+    """A markdown table row in the plasma docs is one 700-character line; returning it
+    whole makes the budget mode cost more than the normal one."""
+    from cbcodesearch.search.hybrid import COMPACT_MAX_CHARS
+
+    snippet = snippet_of("| " + "x" * 900 + " |", compact=True)
+    assert len(snippet) == COMPACT_MAX_CHARS + 1
+    assert snippet.endswith("…")
+
+
+def test_compact_mode_returns_the_first_real_line():
+    """Locations plus one line of context: the tight-budget shape §8.7 asks for."""
+    assert snippet_of("\n\n  func Compact() {\n\tbody\n}", compact=True) == "func Compact() {"
+
+
+# -- live ----------------------------------------------------------------------------------
+
+
+LIVE_CORPUS = "~/mirrors/plasma"
+
+
+@pytest.fixture
+async def live_stack(monkeypatch):
+    """The plasma corpus, indexed by the Phase 4 pipeline and built by step 5.1."""
+    from pathlib import Path
+
+    # Undo the module-wide pin: a fake machine identity names a different collection, and
+    # the test would look for the corpus under a name nothing ever wrote.
+    monkeypatch.setattr(k, "machine_identity", REAL_MACHINE_IDENTITY)
+
+    from cbcodesearch.embed.ollama import OllamaEmbedder
+    from cbcodesearch.store.couchbase import CouchbaseStore
+    from tests.conftest import live_settings
+
+    configured = live_settings()
+    root = Path(LIVE_CORPUS).expanduser()
+    if configured is None or not root.is_dir():
+        pytest.skip("no .env.local, or the pinned corpus is not on this machine")
+
+    store = CouchbaseStore(configured)
+    try:
+        await store.open()
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"cluster not reachable: {type(exc).__name__}")
+    if not await store.collection_exists(k.collection_name(root)):
+        await store.close()
+        pytest.skip(f"{root} is not indexed on this cluster")
+
+    embedder = OllamaEmbedder(configured)
+    try:
+        await embedder.open()
+    except Exception as exc:  # noqa: BLE001
+        await store.close()
+        pytest.skip(f"Ollama not reachable: {type(exc).__name__}")
+    try:
+        yield configured, store, embedder, root
+    finally:
+        await embedder.close()
+        await store.close()
+
+
+async def test_live_a_conceptual_query_finds_the_right_file(live_stack):
+    """The whole product claim in one assertion: a question with none of the identifiers
+    in it lands on the code that answers it."""
+    configured, store, embedder, root = live_stack
+    result = await search("reclaim log space below an offset", root=root,
+                          settings=configured, store=store, embedder=embedder, limit=10)
+
+    assert result.arms == (DENSE_INDEX, SPARSE_INDEX)
+    assert len(result.hits) == 10
+    assert [hit.rank for hit in result.hits] == list(range(1, 11))
+    assert all(hit.score > 0 for hit in result.hits)
+    assert any("log" in hit.relative_path for hit in result.hits[:3]), \
+        [hit.location for hit in result.hits[:3]]
+
+
+async def test_live_an_exact_identifier_is_found_by_the_lexical_arm(live_stack):
+    configured, store, embedder, root = live_stack
+    result = await search("lssCtx", root=root, settings=configured, store=store,
+                          embedder=embedder, limit=5)
+    assert result.hits
+    assert any("lssctx" in hit.relative_path.lower() for hit in result.hits)
+
+
+async def test_live_results_are_bounded_in_size(live_stack):
+    """§8.7 is a product requirement, not formatting: the claim is fewer tokens than grep."""
+    configured, store, embedder, root = live_stack
+    result = await search("recovery", root=root, settings=configured, store=store,
+                          embedder=embedder, limit=10)
+    assert all(len(hit.snippet) <= 1000 for hit in result.hits)
+
+    compact = await search("recovery", root=root, settings=configured, store=store,
+                           embedder=embedder, limit=10, compact=True)
+    assert sum(len(hit.snippet) for hit in compact.hits) < \
+        sum(len(hit.snippet) for hit in result.hits)

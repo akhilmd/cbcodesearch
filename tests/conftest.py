@@ -20,6 +20,18 @@ def live_settings(**overrides):
     return load_settings(env_file=ENV_FILE, **overrides)
 
 
+@pytest.fixture(autouse=True)
+def _forget_verified_plans():
+    """The plan cache is process-wide (one EXPLAIN per shape per collection per process),
+    so without this a test asserting that a bad plan is refused passes only when it runs
+    first."""
+    from cbcodesearch.store.indexes import reset_plan_cache
+
+    reset_plan_cache()
+    yield
+    reset_plan_cache()
+
+
 @pytest.fixture
 async def store():
     """An open `CouchbaseStore` against the local cluster, skipped when unreachable.
