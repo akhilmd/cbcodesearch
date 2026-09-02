@@ -116,6 +116,11 @@ class SyncResult:
     #: Full-hash pass only (P26).
     manifests_removed: int = 0
     orphans_swept: int = 0
+    #: P13's other half: the full-hash sweep recomputes `__stats__` from the chunks that
+    #: actually exist, so CAS-delta drift is bounded by one sweep interval instead of
+    #: accumulating forever. `stats_corrected` is the `documentCount` error it found.
+    stats_rebuilt: bool = False
+    stats_corrected: int = 0
     #: Normally empty: the indexes exist by the time a sync runs. Non-empty when this pass
     #: finished what a killed `build_index` started (P-INV-3).
     indexes_built: tuple[str, ...] = ()
@@ -145,7 +150,8 @@ class SyncResult:
         return self.reused / total if total else 1.0
 
     def summary(self) -> str:
-        if not (self.changed or self.files_failed or self.files_current):
+        if not (self.changed or self.files_failed or self.files_current
+                or self.stats_corrected):
             return (f"nothing changed ({self.files_scanned} files, "
                     f"{self.files_hashed} hashed) in {self.duration_seconds:.1f}s")
         parts = [(f"{self.files_added} added, {self.files_modified} modified, "
@@ -165,6 +171,8 @@ class SyncResult:
             parts.append(f"retrained the codebook in {self.rebuild_seconds:.1f}s")
         if self.rebuild_pending:
             parts.append("a codebook rebuild failed; the next sync will repair it")
+        if self.stats_corrected:
+            parts.append(f"corrected the corpus count by {self.stats_corrected:+d}")
         for count, label in ((self.oversized, "chunks too long to embed"),
                              (self.files_failed, "files failed"),
                              (self.files_poisoned, "files skipped as poison"),
@@ -523,6 +531,17 @@ async def _sweep(store, collection: str, scanned, result: SyncResult, *,
         claimed.update(document.get("chunkIds") or ())
     outcome = await sweep_orphans(store, collection, claimed=claimed, before=before)
     result.orphans_swept = outcome.deleted
+
+    # P13, the half that was specified but never wired up: `__stats__` accumulates by CAS
+    # delta, so a lost delta, a crash between write and delta, or a sweep's own deletions
+    # leave it slightly wrong forever. Recompute it here, after the deletions above so it
+    # counts what survives. That bounds the error to one sweep interval and gives BM25 a
+    # number that is periodically exact.
+    stats = StatsStore(store, collection)
+    before_count = (await stats.read()).document_count
+    rebuilt = await stats.rebuild()
+    result.stats_rebuilt = True
+    result.stats_corrected = rebuilt.document_count - before_count
 
 
 # -- the snapshot (§4.6, R7) -------------------------------------------------------------

@@ -111,6 +111,9 @@ class IndexResult:
     embedded: int = 0
     reused: int = 0
     revectored: int = 0
+    #: Chunks whose content was already correct but whose line numbers had moved (P10).
+    #: Only ever non-zero when indexing over a collection that already holds the file.
+    retagged: int = 0
     stored: int = 0
     already_present: int = 0
     oversized: int = 0
@@ -136,6 +139,8 @@ class IndexResult:
             parts.append(f"{self.reused} vectors reused")
         if self.revectored:
             parts.append(f"{self.revectored} revectored")
+        if self.retagged:
+            parts.append(f"{self.retagged} retagged")
         if self.oversized:
             parts.append(f"{self.oversized} too long to embed")
         if self.files_failed:
@@ -372,13 +377,23 @@ async def _flush(batch: Sequence[tuple[PackedChunk, str]], store: CouchbaseStore
     to_embed: list[str] = []
     pending: list[tuple[str, PackedChunk, str]] = []
     revector: set[str] = set()
+    retag: dict[str, tuple[int, int, list]] = {}
     for key, (chunk, text) in wanted.items():
         content_hash = embedder.content_hash(text)
         stored = existing.get(key)
         if stored is not None:
             if stored.get("contentHash") == content_hash:
-                # Same key and same embedded text: the document already holds exactly what we
-                # would write. Nothing to do, nothing to count as work.
+                # Same key and same embedded text: vectors and content are already right.
+                # The *spans* need not be, since neither the key (P2) nor the embedded
+                # text moves when code above the chunk shifts. This path then writes a
+                # manifest saying the file is current, so every later sync takes the fast
+                # path and stale line numbers become permanent. P10's retag is the same
+                # answer the reconcile gives, for the same reason.
+                occurrences = [list(span) for span in chunk.occurrences]
+                if (stored.get("startLine"), stored.get("endLine"),
+                        stored.get("occurrences")) != (chunk.start_line, chunk.end_line,
+                                                       occurrences):
+                    retag[key] = (chunk.start_line, chunk.end_line, occurrences)
                 result.already_present += 1
                 result.reused += 1
                 continue
@@ -387,6 +402,12 @@ async def _flush(batch: Sequence[tuple[PackedChunk, str]], store: CouchbaseStore
             revector.add(key)
         pending.append((key, chunk, content_hash))
         to_embed.append(text)
+
+    if retag:
+        # Display metadata only: no vectors, no re-keying, and safe without a CAS gate
+        # because the content hash it rests on was just confirmed (P24).
+        (await store.retag_many(collection, retag)).raise_for_failures()
+        result.retagged += len(retag)
 
     if not pending:
         return

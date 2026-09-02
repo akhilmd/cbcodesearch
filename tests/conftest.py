@@ -104,4 +104,5 @@ def fake_sync_services(monkeypatch):
     monkeypatch.setattr(sync_module, "StatsStore", FakeStats)
     monkeypatch.setattr(sync_module, "IndexManager", FakeIndexManager)
     FakeIndexManager.reset()
+    FakeStats.reset()
     return FakeIndexManager

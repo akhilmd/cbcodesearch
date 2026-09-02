@@ -72,6 +72,7 @@ class FakeStore:
         self.created: list[str] = []
         self.replaced: dict[str, dict] = {}
         self.upserted: dict[str, dict] = {}
+        self.retagged: dict[str, tuple] = {}
         self.deltas: list[tuple[int, dict]] = []
         self.settings = settings()
 
@@ -113,6 +114,14 @@ class FakeStore:
         self.upserted.update(documents)
         self.documents.update(documents)
         return BatchResult(stored=list(documents))
+
+    async def retag_many(self, collection, spans, concurrency=32):
+        """Sub-doc writes: three display fields, never the content or the vectors."""
+        self.retagged.update(spans)
+        for key, (start, end, occurrences) in spans.items():
+            self.documents[key] |= {"startLine": start, "endLine": end,
+                                    "occurrences": occurrences}
+        return BatchResult(stored=list(spans))
 
     def chunks(self) -> dict[str, dict]:
         return {key: doc for key, doc in self.documents.items()
@@ -293,6 +302,46 @@ async def test_a_second_pass_over_an_unchanged_tree_embeds_nothing(tmp_path):
     assert first.stored == 1
     assert second.stored == 0 and second.already_present == 1
     assert again.embedded == [], "nothing was re-embedded"
+
+
+async def test_a_chunk_that_only_moved_is_retagged_not_left_stale(tmp_path):
+    """Found by step 6.7's concurrency gate. A manual index over a collection that
+    already holds the file (the "index mid-flight" case) used to treat a matching
+    contentHash as "already holds exactly what we would write". It does not: neither the
+    key (P2) nor the embedded text moves when code *above* the chunk shifts. The path
+    then writes a manifest saying the file is current, so every later sync takes the
+    fast path and the wrong line numbers become permanent."""
+    body = "\n".join(GO.replace("Compact", f"Compact{index}") for index in range(6))
+    root = write_corpus(tmp_path, {"storage/lss.go": body})
+    store = FakeStore()
+    await build_index(root, settings(), store=store, embedder=FakeEmbedder())
+    before = {key: (doc["startLine"], doc["endLine"])
+              for key, doc in store.chunks().items()}
+
+    # The same code, pushed down the file by an edit above it.
+    (root / "storage" / "lss.go").write_text("// a new header comment\n\n" + body)
+    embedder = FakeEmbedder()
+    result = await build_index(root, settings(), store=store, embedder=embedder)
+
+    moved = {key for key, doc in store.chunks().items()
+             if key in before and (doc["startLine"], doc["endLine"]) != before[key]}
+    assert moved, "the edit must actually have moved a surviving chunk"
+    assert result.retagged == len(store.retagged) == len(moved)
+    for key in moved:
+        assert store.chunks()[key]["startLine"] == before[key][0] + 2
+        assert key not in embedder.embedded, "a retag costs no vectors (P10)"
+
+
+async def test_a_chunk_that_did_not_move_is_not_rewritten(tmp_path):
+    """The retag must be driven by the spans actually differing; retagging every
+    already-present chunk would turn a free re-index into a collection-wide write."""
+    root = write_corpus(tmp_path, {"storage/lss.go": GO})
+    store = FakeStore()
+    await build_index(root, settings(), store=store, embedder=FakeEmbedder())
+
+    result = await build_index(root, settings(), store=store, embedder=FakeEmbedder())
+
+    assert result.already_present and not result.retagged and not store.retagged
 
 
 async def test_force_drops_the_collection_first(tmp_path):

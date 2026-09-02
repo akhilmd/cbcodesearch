@@ -211,10 +211,21 @@ class FakeStore:
 
 
 class FakeStats:
-    """`__stats__` has its own CAS-composition tests. Only the document count the churn
-    gate reads (P14) matters here, so the fake carries one."""
+    """`__stats__` has its own CAS-composition tests. What matters here is the document
+    count the churn gate reads (P14) and, since the sweep now recomputes it (P13), a
+    `rebuild` that really recounts the store, so a drifted count can be seen healing.
+
+    The count lives on the class because the real one lives in the collection: each sweep
+    builds a fresh `StatsStore`, and a per-instance count would forget between passes.
+    """
 
     document_count = 0
+    rebuilds: ClassVar[int] = 0
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.document_count = 0
+        cls.rebuilds = 0
 
     def __init__(self, store, collection):
         self.store = store
@@ -223,6 +234,11 @@ class FakeStats:
         return None
 
     async def read(self, *, with_cas: bool = False):
+        return self
+
+    async def rebuild(self, *_args, **_kwargs):
+        type(self).document_count = len(self.store.chunks())
+        type(self).rebuilds += 1
         return self
 
 

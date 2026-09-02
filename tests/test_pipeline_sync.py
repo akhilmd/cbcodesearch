@@ -26,6 +26,7 @@ from sync_fakes import (
     Crash,
     FakeEmbedder,
     FakeIndexManager,
+    FakeStats,
     FakeStore,
     go_file,
     run,
@@ -339,6 +340,49 @@ async def test_the_full_hash_pass_sweeps_chunks_no_manifest_claims(corpus):
 
     assert result.orphans_swept == 1
     assert orphan not in store.documents
+
+
+async def test_the_full_hash_sweep_makes_the_corpus_count_exact_again(corpus):
+    """P13: `__stats__` accumulates by CAS delta, so a lost delta leaves BM25 resting on
+    a number that is quietly wrong forever. The sweep is what bounds that error."""
+    store = store_for()
+    await seed(corpus, store)
+    FakeStats.document_count = 999  # a delta that never landed
+
+    result = await run(corpus, store, rehash=True)
+
+    assert result.stats_rebuilt
+    assert FakeStats.document_count == len(store.chunks())
+    assert result.stats_corrected == len(store.chunks()) - 999
+    assert "corrected the corpus count" in result.summary()
+
+
+async def test_the_recount_happens_after_the_sweep_has_deleted(corpus):
+    """Counting before the deletions would write back the number the sweep just made
+    wrong: exact for an instant, then stale for a whole cycle."""
+    store = store_for()
+    await seed(corpus, store)
+    orphan = k.chunk_key("store/lss.go", "orphaned by a crash")
+    store.documents[orphan] = {"type": "chunk", "relativePath": "store/lss.go",
+                               "content": "orphaned by a crash", "indexedAt": "2000-01-01"}
+
+    result = await run(corpus, store, rehash=True)
+
+    assert result.orphans_swept == 1
+    assert orphan not in store.documents
+    assert FakeStats.document_count == len(store.chunks()), "counted the swept orphan"
+
+
+async def test_the_ordinary_pass_does_not_recount_the_corpus(corpus):
+    """A full recount reads every chunk document. That is a once-every-N cost, not a
+    per-sync one."""
+    store = store_for()
+    await seed(corpus, store)
+    FakeStats.reset()
+
+    result = await run(corpus, store)
+
+    assert not result.stats_rebuilt and FakeStats.rebuilds == 0
 
 
 async def test_the_sweep_leaves_chunks_another_server_has_just_written(corpus):
