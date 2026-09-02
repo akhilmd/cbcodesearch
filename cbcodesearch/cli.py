@@ -26,6 +26,14 @@ def _duration(seconds: float) -> str:
     return f"{minutes}m{rest:02d}s" if minutes < 90 else f"{minutes // 60}h{minutes % 60:02d}m"
 
 
+def _scope(settings) -> tuple:
+    """The terminal's equivalent of the workspace roots: `CBCODESEARCH_ROOTS` plus the cwd,
+    so a short name typed from inside a repo means that repo."""
+    from pathlib import Path
+
+    return (*settings.roots, Path.cwd())
+
+
 def index_main(codebases: list[str], settings, *, rebuild: bool = False,
                rehash: bool = False) -> int:
     """`cbcodesearch index <codebase>...`. Build each missing index, sync each existing one.
@@ -88,7 +96,8 @@ def index_main(codebases: list[str], settings, *, rebuild: bool = False,
                 if is_explicit_path(codebase) or Path(codebase).is_dir():
                     paths.append(codebase)
                 else:
-                    paths.append(await resolve_indexed_path(store, codebase))
+                    paths.append(await resolve_indexed_path(store, codebase,
+                                                            roots=_scope(settings)))
             coordinator = Coordinator(settings, clients=clients)
             synced = SyncReport(unindexed=list(paths)) if rebuild else await sync_all(
                 coordinator, paths, rehash=rehash, on_progress=show)
@@ -167,7 +176,7 @@ def search_main(query: str, codebase: str, settings, *, limit: int = 10,
         await store.open()
         try:
             await embedder.open()
-            root = await resolve_codebase(store, codebase)
+            root = await resolve_codebase(store, codebase, roots=_scope(settings))
             return await search(query, root=root, settings=settings, store=store,
                                 embedder=embedder, limit=limit, compact=compact,
                                 subtree=subtree, include=include)
@@ -273,7 +282,7 @@ def status_main(codebase: str | None, settings) -> int:
                 return 0
             from .server import _meta_for
 
-            meta = await _meta_for(store, codebase)
+            meta = await _meta_for(store, codebase, roots=_scope(settings))
             if meta is None:
                 print(f"{codebase} is not indexed on this machine. "
                       f"Run `cbcodesearch index {codebase}` to make it searchable.")
@@ -308,7 +317,7 @@ def delete_main(codebase: str, settings) -> int:
         store = CouchbaseStore(settings)
         await store.open()
         try:
-            resolved = await resolve_indexed_path(store, codebase)
+            resolved = await resolve_indexed_path(store, codebase, roots=_scope(settings))
             collection = k.collection_name(k.resolve_root(resolved))
             if not await store.drop_collection(collection):
                 print(f"{codebase} was not indexed on this machine; nothing to delete.")

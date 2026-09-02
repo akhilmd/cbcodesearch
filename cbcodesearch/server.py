@@ -44,8 +44,9 @@ INSTRUCTIONS = """\
 cbcodesearch gives you semantic + lexical code search over indexed repositories, backed by
 Couchbase vector search. When you need to find or understand code, reach for `search`
 before grep/glob: it searches by meaning as well as by keyword, so one query usually
-replaces several rounds of grep-then-read. Indexes stay current automatically; `index`
-is there for the moment right after an edit.
+replaces several rounds of grep-then-read. Name a codebase by its repo folder name
+("bhive") or omit it when the workspace makes it obvious. Indexes stay current
+automatically; `index` is there for the moment right after an edit.
 """
 
 SEARCH_DESCRIPTION = """\
@@ -59,11 +60,19 @@ Reach for this first when:
   "how are tombstones purged", "what validates the config".
 - You know a symptom or a domain term but not the identifier or the file.
 - You want the implementation, its tests and related code in one ranked list.
-- Exact identifiers work too ("PassiveDurabilityMonitor"); the lexical arm covers them.
+- Exact identifiers work too ("PassiveDurabilityMonitor"): the lexical arm covers them,
+  case- and style-insensitively (plasmaDump = plasma_dump). If you are about to run
+  `grep ... | head`, that is this tool's query.
 
-Grep is still the better tool for exhaustively listing every literal occurrence of a
-known string (before a rename, say), and for a file you edited seconds ago if the index
-has not caught up; call `index` for that.
+Grep keeps the jobs where its guarantees are the point: complete enumeration of every
+occurrence (renames, audits, counts), punctuation-exact or regex patterns, content that
+is not indexed (logs, gitignored files), and a file edited seconds ago: call `index`,
+then search.
+
+Choosing the codebase: omit `codebase` when it is unambiguous, i.e. only one codebase
+is indexed, or only one of the current workspace's roots is, and it is picked
+automatically. Otherwise the repo folder name is enough (codebase="bhive"); if several
+match, the workspace breaks the tie, and a true tie returns the candidates to pick from.
 
 Results give file paths, line ranges and ranked snippets: follow up by reading the files
 it points at, rather than scanning directories.
@@ -227,20 +236,20 @@ def _fresh_index(coordinator) -> bool:
                for run in coordinator.recent_runs())
 
 
-async def _meta_for(store, path: str):
+async def _meta_for(store, path: str, roots=()):
     """The `__meta__` of one codebase, or None when this machine has not indexed it.
 
     An explicit path is matched *resolved*, so `~/repo`, `repo/.` and a symlinked route
     all find the same collection instead of reporting "not indexed". A short name resolves
-    against the registry ("bhive"); one naming several codebases is an error rather than a
-    guess, but one naming none returns None: for a status call, "not indexed" is an
-    answer, not a failure.
+    against the registry ("bhive"), workspace roots breaking ties; a remaining tie is an
+    error rather than a guess, but a name matching nothing returns None: for a status
+    call, "not indexed" is an answer, not a failure.
     """
     from .search.hybrid import indexed_codebases, is_explicit_path, match_one
 
     indexed = await indexed_codebases(store)
     if not is_explicit_path(path):
-        return match_one(indexed, path)
+        return match_one(indexed, path, roots=roots)
     try:
         wanted = str(k.resolve_root(path))
     except OSError:
@@ -274,7 +283,7 @@ async def _index_targets(runtime, codebase: str | None) -> list[Path]:
         return [target]
     # A short name can only mean a codebase that is already indexed.
     store, _ = await runtime.clients()
-    return [Path(await resolve_indexed_path(store, codebase))]
+    return [Path(await resolve_indexed_path(store, codebase, roots=runtime.roots.current()))]
 
 
 async def _index_one(runtime, target: Path, *, rehash: bool):
@@ -443,7 +452,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         Args:
             query: what you are looking for, as natural language or an identifier.
             codebase: absolute path, or the repo folder name ("bhive"). Optional when
-                only one codebase is indexed.
+                only one codebase is indexed, or only one is in the workspace.
             subtree: restrict to a subtree, e.g. "packages/core/".
             include: keep only matching files. An entry starting with "." is a file
                 extension (".go"); anything else matches anywhere in the path ("pkg/").
@@ -455,9 +464,12 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         from .store.couchbase import StoreError
 
         runtime: Runtime = context.request_context.lifespan_context["runtime"]
+        # Workspace roots break short-name ties, so they must be fresh on a first call.
+        await update_roots(runtime, context.session)
         try:
             store, embedder = await runtime.clients()
-            root, prefix = await resolve_search_target(store, codebase, subtree or "")
+            root, prefix = await resolve_search_target(store, codebase, subtree or "",
+                                                       roots=runtime.roots.current())
             result = await hybrid_search(
                 query, root=root, settings=runtime.settings, store=store,
                 embedder=embedder, limit=limit, subtree=prefix,
@@ -525,7 +537,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                         + _status_coda(statuses,
                                        fresh_index=_fresh_index(runtime.coordinator)))
 
-            meta = await _meta_for(store, codebase)
+            meta = await _meta_for(store, codebase, roots=runtime.roots.current())
             if meta is None:
                 run = runtime.coordinator.last_run(codebase)
                 failed = f" The last attempt failed: {run.error}" if run and run.error \
@@ -557,9 +569,11 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         from .store.couchbase import StoreError
 
         runtime: Runtime = context.request_context.lifespan_context["runtime"]
+        await update_roots(runtime, context.session)
         try:
             store, _ = await runtime.clients()
-            path = await resolve_indexed_path(store, codebase)
+            path = await resolve_indexed_path(store, codebase,
+                                              roots=runtime.roots.current())
             collection = k.collection_name(k.resolve_root(path))
             dropped = await store.drop_collection(collection)
         except StoreError as exc:

@@ -33,7 +33,7 @@ import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePath
 
 from ..config import Settings
 from ..embed.ollama import OllamaEmbedder
@@ -554,31 +554,71 @@ def _ambiguous_error(matches: list, name: str) -> SearchError:
                        f'Pass more of the path to say which one.')
 
 
-def match_one(indexed: list, name: str):
+def in_workspace(codebase_path: str, roots: Sequence[str | Path]) -> bool:
+    """Whether a codebase is what a workspace root points at.
+
+    Containment counts both ways: a codebase equal to a root (the usual case; roots are
+    what got indexed), a codebase *inside* a root (a workspace folder holding several
+    repos), and a root inside the codebase (the CLI's cwd, somewhere within the repo).
+    The registry is machine-wide, so this is the only signal that says "the plasma in
+    front of you" when two plasmas are indexed.
+    """
+    target = PurePath(k.nfc(str(codebase_path)))
+    for root in roots:
+        try:
+            resolved = PurePath(str(k.resolve_root(root)))
+        except (OSError, RuntimeError):  # pragma: no cover - an unresolvable root
+            continue
+        if (target == resolved or target.is_relative_to(resolved)
+                or resolved.is_relative_to(target)):
+            return True
+    return False
+
+
+def _scoped(matches: list, roots: Sequence) -> list:
+    """Narrow several matches by the workspace, when that yields a *sole* survivor.
+
+    Scoping is a tie-breaker, never a filter: several workspace members stay ambiguous
+    (all worth listing), and zero workspace members leaves the original set, since a
+    short name may legitimately mean a codebase from another workspace.
+    """
+    if not roots:
+        return matches
+    inside = [meta for meta in matches if in_workspace(meta.codebase_path, roots)]
+    return inside or matches
+
+
+def match_one(indexed: list, name: str, *, roots: Sequence = ()):
     """The single codebase a short name denotes, or None when it names none.
 
-    Several matches raise rather than guess: acting on the wrong codebase is worse than
-    asking again.
+    Several matches are first scoped to the workspace roots (a sole member of the current
+    workspace wins); a remaining tie raises rather than guessing, since acting on the
+    wrong codebase is worse than asking again.
     """
-    matches = match_codebases(indexed, name)
+    matches = _scoped(match_codebases(indexed, name), roots)
     if len(matches) > 1:
         raise _ambiguous_error(matches, name)
     return matches[0] if matches else None
 
 
-async def resolve_codebase(store: CouchbaseStore, path: str | None) -> str:
-    """An explicit path wins; a short name resolves against the registry; no `codebase`
-    means "the" codebase, if exactly one is indexed (§7.1).
+async def resolve_codebase(store: CouchbaseStore, path: str | None, *,
+                           roots: Sequence = ()) -> str:
+    """An explicit path wins; a short name resolves against the registry, scoped by the
+    workspace; no `codebase` means "the" codebase: the only one indexed, or the only one
+    of `roots` that is (§7.1).
 
     Short names are the grammar agents use: the first real session reached for `"bhive"`,
-    not the absolute path (findings 2026-09-02). Zero and several are both errors that say
-    what to do: told nothing, an agent concludes the code does not exist and acts on that.
+    not the absolute path (findings 2026-09-02). The workspace tier exists because the
+    registry is machine-wide: a second `plasma` indexed from another workspace must not
+    cost every session an error when the client's roots already say which one is meant.
+    Zero and a true tie are still errors that say what to do: told nothing, an agent
+    concludes the code does not exist and acts on that.
     """
     if path and is_explicit_path(path):
         return path
     indexed = await indexed_codebases(store)
     if path:
-        found = match_one(indexed, path)
+        found = match_one(indexed, path, roots=roots)
         if found is None:
             raise _no_match_error(indexed, path)
         return found.codebase_path
@@ -586,47 +626,57 @@ async def resolve_codebase(store: CouchbaseStore, path: str | None) -> str:
         return indexed[0].codebase_path
     if not indexed:
         raise _no_match_error(indexed, "")
-    listing = ", ".join(meta.codebase_path for meta in indexed)
-    raise SearchError(f'{len(indexed)} codebases are indexed; pass `codebase` to say which '
+    scoped = _scoped(indexed, roots)
+    if len(scoped) == 1:
+        return scoped[0].codebase_path
+    where = "in this workspace" if len(scoped) < len(indexed) else "indexed"
+    listing = ", ".join(meta.codebase_path for meta in scoped)
+    raise SearchError(f'{len(scoped)} codebases are {where}; pass `codebase` to say which '
                       f'one; the repo folder name is enough (e.g. '
-                      f'codebase="{_basename_example(indexed)}"): {listing}')
+                      f'codebase="{_basename_example(scoped)}"): {listing}')
 
 
 async def resolve_search_target(store: CouchbaseStore, path: str | None,
-                                subtree: str = "") -> tuple[str, str]:
+                                subtree: str = "", *,
+                                roots: Sequence = ()) -> tuple[str, str]:
     """The codebase to search and the subtree filter that remains after resolving it.
 
     Covers the one call shape `resolve_codebase` cannot: no `codebase`, several codebases,
     and a `subtree` whose first segment names one of them, the natural way an agent says
     "search the bhive codebase" (the verbatim first call of the first real session).
     Reinterpreting it is strictly compatible: without a `codebase` that call always errored.
-    Only the exact-folder-name tier applies; a subtree filter that merely *contains* a
-    codebase's name far more likely means the subtree.
+    Only the exact-folder-name tier applies (a subtree filter that merely *contains* a
+    codebase's name far more likely means the subtree), scoped by the workspace like every
+    other short name.
     """
     if path:
-        return await resolve_codebase(store, path), subtree
+        return await resolve_codebase(store, path, roots=roots), subtree
     try:
-        return await resolve_codebase(store, None), subtree
+        return await resolve_codebase(store, None, roots=roots), subtree
     except SearchError:
         if not subtree:
             raise
         first, _, rest = k.nfc(subtree).strip("/").partition("/")
         wanted = first.casefold()
-        matches = [meta for meta in await indexed_codebases(store)
-                   if k.nfc(meta.codebase_path).casefold().rsplit("/", 1)[-1] == wanted]
+        matches = _scoped(
+            [meta for meta in await indexed_codebases(store)
+             if k.nfc(meta.codebase_path).casefold().rsplit("/", 1)[-1] == wanted],
+            roots)
         if len(matches) == 1:
             return matches[0].codebase_path, rest
         raise
 
 
-async def resolve_indexed_path(store: CouchbaseStore, path: str) -> str:
+async def resolve_indexed_path(store: CouchbaseStore, path: str, *,
+                               roots: Sequence = ()) -> str:
     """`codebase` as the registry knows it: explicit paths pass through, short names must
-    name exactly one indexed codebase. For the tools that *operate on* an existing index
-    (sync, `delete`), where a name matching nothing is a wrong target, not a first run."""
+    name exactly one indexed codebase (workspace roots break ties). For the tools that
+    *operate on* an existing index (sync, `delete`), where a name matching nothing is a
+    wrong target, not a first run."""
     if is_explicit_path(path):
         return path
     indexed = await indexed_codebases(store)
-    found = match_one(indexed, path)
+    found = match_one(indexed, path, roots=roots)
     if found is None:
         raise _no_match_error(indexed, path)
     return found.codebase_path

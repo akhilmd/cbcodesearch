@@ -635,6 +635,115 @@ async def test_an_ambiguous_prefix_is_not_guessed():
     assert "pass `codebase`" in str(raised.value)
 
 
+# -- workspace scoping (step 7.0d): "the plasma in front of you" -------------------------------
+
+
+def two_plasmas() -> RegistryStore:
+    """The registry is machine-wide: one plasma per workspace, both on this cluster."""
+    return RegistryStore({"code_aa": meta_for("/w/couchbase/plasma"),
+                          "code_bb": meta_for("/mirrors/plasma")})
+
+
+async def test_the_workspace_breaks_a_short_name_tie():
+    got = await resolve_codebase(two_plasmas(), "plasma",
+                                 roots=("/w/couchbase/plasma",))
+    assert got == "/w/couchbase/plasma"
+
+
+async def test_the_other_workspace_gets_the_other_plasma():
+    got = await resolve_codebase(two_plasmas(), "plasma", roots=("/mirrors/plasma",))
+    assert got == "/mirrors/plasma"
+
+
+async def test_a_true_tie_both_in_the_workspace_still_errors():
+    with pytest.raises(SearchError) as raised:
+        await resolve_codebase(two_plasmas(), "plasma",
+                               roots=("/w/couchbase/plasma", "/mirrors/plasma"))
+    assert "/w/couchbase/plasma" in str(raised.value)
+    assert "/mirrors/plasma" in str(raised.value)
+
+
+async def test_a_name_from_no_workspace_still_lists_every_candidate():
+    """Scoping is a tie-breaker, not a filter: a short name may legitimately mean a
+    codebase from another workspace, so zero members leaves the full candidate list, as
+    the *ambiguity* error, not "does not name an indexed codebase"."""
+    with pytest.raises(SearchError) as raised:
+        await resolve_codebase(two_plasmas(), "plasma", roots=("/elsewhere/repo",))
+    assert "names 2 indexed codebases" in str(raised.value)
+    assert "/w/couchbase/plasma" in str(raised.value)
+    assert "/mirrors/plasma" in str(raised.value)
+
+
+async def test_no_path_resolves_to_the_only_workspace_member():
+    """A single-repo window with six codebases indexed machine-wide: the bare call with no
+    `codebase` must mean the codebase in front of the agent, not an error."""
+    got = await resolve_codebase(workspace_store(), None, roots=("/w/magma",))
+    assert got == "/w/magma"
+
+
+async def test_no_path_with_two_workspace_members_errors_over_those():
+    with pytest.raises(SearchError) as raised:
+        await resolve_codebase(workspace_store(), None,
+                               roots=("/w/magma",
+                                      "/w/goproj/src/github.com/couchbase/nitro"))
+    message = str(raised.value)
+    assert "in this workspace" in message
+    assert "/w/magma" in message and "nitro" in message
+    assert "bhive" not in message  # not a workspace member, not worth listing
+
+
+async def test_no_path_with_no_roots_keeps_the_original_error():
+    with pytest.raises(SearchError) as raised:
+        await resolve_codebase(workspace_store(), None)
+    assert "are indexed" in str(raised.value)
+
+
+async def test_a_sole_workspace_member_wins_before_any_reinterpretation():
+    """With exactly one indexed workspace member the bare call resolves to it, so the
+    prefix stays what the caller said (a subtree filter) by the same rule that protects
+    the single-codebase case: reinterpret only what would otherwise error."""
+    root, prefix = await resolve_search_target(
+        two_plasmas(), None, subtree="plasma/cmd", roots=("/mirrors/plasma",))
+    assert (root, prefix) == ("/mirrors/plasma", "plasma/cmd")
+
+
+async def test_the_workspace_scopes_the_prefix_reinterpretation_too():
+    """Two workspace members, so the bare call still errors, and the prefix names one of
+    two same-named codebases: the workspace picks between the plasmas."""
+    store = RegistryStore({"code_aa": meta_for("/w/couchbase/plasma"),
+                           "code_bb": meta_for("/mirrors/plasma"),
+                           "code_cc": meta_for("/w/nitro")})
+    root, prefix = await resolve_search_target(
+        store, None, subtree="plasma/cmd",
+        roots=("/w/couchbase/plasma", "/w/nitro"))
+    assert (root, prefix) == ("/w/couchbase/plasma", "cmd")
+
+
+async def test_a_root_that_is_the_parent_folder_still_scopes():
+    """A workspace whose one root is the folder *containing* the repos."""
+    got = await resolve_codebase(two_plasmas(), "plasma", roots=("/w",))
+    assert got == "/w/couchbase/plasma"
+
+
+async def test_the_cwd_inside_a_repo_scopes_like_a_root():
+    """The CLI's scope signal: a cwd deep inside one of the candidates."""
+    got = await resolve_codebase(two_plasmas(), "plasma",
+                                 roots=("/mirrors/plasma/cmd/tools",))
+    assert got == "/mirrors/plasma"
+
+
+async def test_an_explicit_path_never_consults_the_workspace():
+    got = await resolve_codebase(two_plasmas(), "/somewhere/else",
+                                 roots=("/mirrors/plasma",))
+    assert got == "/somewhere/else"
+
+
+async def test_resolve_indexed_path_uses_the_workspace_tie_break():
+    got = await resolve_indexed_path(two_plasmas(), "plasma",
+                                     roots=("/mirrors/plasma",))
+    assert got == "/mirrors/plasma"
+
+
 # -- client-side fusion (step 5.3) -----------------------------------------------------------
 
 

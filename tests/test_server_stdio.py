@@ -154,8 +154,11 @@ def test_descriptions_steer_the_agent():
     """Descriptions are product surface (§7.1): wording measurably changes which tool an
     agent reaches for. Pin the load-bearing parts."""
     assert "PREFER THIS OVER grep" in SEARCH_DESCRIPTION
-    assert "Grep is still the better tool" in SEARCH_DESCRIPTION  # honest about limits
+    assert "Grep keeps the jobs" in SEARCH_DESCRIPTION  # honest about limits, by guarantee
+    assert "complete enumeration" in SEARCH_DESCRIPTION
     assert "`index`" in SEARCH_DESCRIPTION  # names the remedy for a stale index
+    assert 'codebase="bhive"' in SEARCH_DESCRIPTION  # the short-name grammar is taught
+    assert "workspace" in SEARCH_DESCRIPTION  # and the workspace tie-break with it
 
     assert "coalesce" in INDEX_DESCRIPTION  # a sync is safe to call
     assert "BACKGROUND" in INDEX_DESCRIPTION and "status" in INDEX_DESCRIPTION
@@ -449,6 +452,55 @@ async def test_live_a_short_name_in_subtree_selects_the_codebase(tmp_path):
     assert result.is_error is not True, text
     assert target.codebase_path in text  # it searched the codebase the name denotes
     assert result.structured_content is None  # plain text on the wire, not {"result": …}
+
+
+async def test_live_a_single_root_session_searches_without_naming_a_path(tmp_path):
+    """The 7.0d gate: several codebases indexed machine-wide, but the session's workspace
+    has exactly one root, so a bare `search` with no `codebase` must resolve to it rather
+    than erroring 'pass `codebase`'. This client advertises no roots capability, so
+    CBCODESEARCH_ROOTS is the workspace signal, exactly as the fallback is designed (P15)."""
+    import pytest
+
+    env_file = REPO / ".env.local"
+    if not env_file.is_file():
+        pytest.skip("no .env.local on this machine")
+
+    from cbcodesearch.config import load_settings
+    from cbcodesearch.search.hybrid import indexed_codebases
+    from cbcodesearch.store.couchbase import CouchbaseStore
+
+    settings = load_settings(env_file=str(env_file))
+    store = CouchbaseStore(settings)
+    try:
+        await store.open()
+        indexed = await indexed_codebases(store)
+    except Exception:  # noqa: BLE001 - no cluster is a skip, not a failure
+        indexed = []
+    finally:
+        await store.close()
+    if len(indexed) < 2:
+        pytest.skip("needs several indexed codebases, or no-path resolves trivially")
+    target = indexed[0]
+
+    errlog_path = tmp_path / "stderr.log"
+    with errlog_path.open("w+") as errlog:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "cbcodesearch", "--env-file", str(env_file), "serve"],
+            cwd=str(REPO),
+            env={**os.environ, "CBCODESEARCH_ROOTS": target.codebase_path},
+        )
+        async with (
+            stdio_client(params, errlog=errlog) as (read, write),
+            ClientSession(read, write) as client,
+        ):
+            await client.initialize()
+            result = await client.call_tool("search", {
+                "query": "initialization and configuration", "limit": 3})
+
+    text = result.content[0].text
+    assert result.is_error is not True, text
+    assert target.codebase_path in text  # resolved to the workspace's one root
 
 
 def test_build_server_works_without_any_configuration():
