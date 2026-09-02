@@ -79,6 +79,17 @@ async def test_tool_schemas_match_the_spec_signatures(tmp_path):
         assert by_name["delete"].input_schema["required"] == ["codebase"]
 
 
+async def test_tools_declare_no_output_schema_so_replies_stay_plain_text(tmp_path):
+    """Left to itself the SDK derives an output schema from `-> str` and every reply reaches
+    the client as structured `{"result": "line\\nline"}`: one escaped line, which made the
+    status unreadable in the first real run (findings 2026-09-02). No output schema means
+    no structured wrapper: plain text, real newlines."""
+    async with serve_session(tmp_path) as (client, _, _):
+        for tool in (await client.list_tools()).tools:
+            assert tool.output_schema is None, \
+                f"{tool.name} declares an output schema; replies would render as JSON"
+
+
 async def test_a_call_is_answered_and_fails_honestly(tmp_path):
     """A failure must be an error, not an empty result: an agent told 'no matches' would
     conclude the code does not exist and act on that.
@@ -326,6 +337,7 @@ async def test_live_a_short_name_in_subtree_selects_the_codebase(tmp_path):
     text = result.content[0].text
     assert result.is_error is not True, text
     assert target.codebase_path in text  # it searched the codebase the name denotes
+    assert result.structured_content is None  # plain text on the wire, not {"result": …}
 
 
 def test_build_server_works_without_any_configuration():

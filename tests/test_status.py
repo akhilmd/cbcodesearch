@@ -204,3 +204,23 @@ def test_an_empty_bucket_says_so_rather_than_printing_nothing():
 def test_the_listing_carries_the_counts_that_decide_whether_to_search():
     line = render_all([status()], roots=())
     assert "4201 chunks" in line and "216 files" in line and "searchable" in line
+
+
+def test_the_header_counts_by_state_not_by_registration():
+    """"6 codebase(s) indexed" over entries reading "0 chunks, indexing" misled the first
+    real run (findings 2026-09-02): the header must answer "can I search yet?"."""
+    building = status(codebase_path="/other", collection="code_x", states={})
+    text = render_all([status(), building], roots=())
+    assert text.splitlines()[0].endswith(": 1 searchable, 1 not yet:")
+    assert "indexed on this machine" not in text
+
+
+def test_the_header_when_everything_is_ready_says_all_searchable():
+    text = render_all([status(), status(codebase_path="/other", collection="code_x")],
+                      roots=())
+    assert "2 codebase(s) on this machine, all searchable:" in text
+
+
+def test_the_header_when_nothing_is_ready_says_none_searchable():
+    text = render_all([status(states={})], roots=())
+    assert "none searchable yet" in text.splitlines()[0]

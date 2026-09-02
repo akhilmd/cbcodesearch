@@ -379,7 +379,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
     )
     _install_roots_listener(server)
 
-    @server.tool(name="search", description=SEARCH_DESCRIPTION)
+    @server.tool(name="search", description=SEARCH_DESCRIPTION, structured_output=False)
     async def search(
         context: Context,
         query: str,
@@ -424,7 +424,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             ) from exc
         return format_search_result(result, filtered=bool(prefix or include))
 
-    @server.tool(name="index", description=INDEX_DESCRIPTION)
+    @server.tool(name="index", description=INDEX_DESCRIPTION, structured_output=False)
     async def index(context: Context, codebase: str | None = None,
                     rehash: bool = False) -> str:
         """Build a codebase's index, or sync one that exists.
@@ -454,7 +454,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             ) from exc
         return _index_report(runs)
 
-    @server.tool(name="status", description=STATUS_DESCRIPTION)
+    @server.tool(name="status", description=STATUS_DESCRIPTION, structured_output=False)
     async def status(context: Context, codebase: str | None = None) -> str:
         """Report what is indexed and how far along it is.
 
@@ -492,7 +492,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                 f"check Couchbase."
             ) from exc
 
-    @server.tool(name="delete", description=DELETE_DESCRIPTION)
+    @server.tool(name="delete", description=DELETE_DESCRIPTION, structured_output=False)
     async def delete(context: Context, codebase: str) -> str:
         """Delete a codebase's index entirely.
 

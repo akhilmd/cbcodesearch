@@ -217,7 +217,18 @@ def render_all(statuses: list[CodebaseStatus], *, roots: tuple = ()) -> str:
     """
     lines = []
     if statuses:
-        lines.append(f"{len(statuses)} codebase(s) indexed on this machine:")
+        # "Indexed" would be premature for an entry still loading (the first real index run
+        # listed "0 chunks, indexing" under an "indexed" banner). Count by state instead,
+        # so the header already answers "can I search yet?".
+        total = len(statuses)
+        ready = sum(1 for status in statuses if status.searchable)
+        if ready == total:
+            lines.append(f"{total} codebase(s) on this machine, all searchable:")
+        elif ready:
+            lines.append(f"{total} codebase(s) on this machine: {ready} searchable, "
+                         f"{total - ready} not yet:")
+        else:
+            lines.append(f"{total} codebase(s) on this machine, none searchable yet:")
         lines += [f"  {status.one_line()}" for status in statuses]
     else:
         lines.append("Nothing is indexed on this machine yet.")
