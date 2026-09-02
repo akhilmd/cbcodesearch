@@ -122,6 +122,8 @@ async def test_an_edited_file_is_the_only_one_reconciled(corpus):
     result = await run(corpus, store, embedder)
 
     assert result.files_modified == 1 and result.files_added == 0
+    assert result.modified_paths == ("main.go",)
+    assert result.added_paths == () and result.removed_paths == ()
     assert result.files_hashed == 1, "files whose stat did not move were read anyway"
     assert result.inserted and result.deleted
     assert store.chunks_of("store/lss.go") == {key for key in before
@@ -178,6 +180,7 @@ async def test_a_rename_adds_before_it_removes(corpus):
     result = await run(corpus, store)
 
     assert result.files_added == 1 and result.files_removed == 1
+    assert result.added_paths == ("cmd.go",) and result.removed_paths == ("main.go",)
     assert store.chunks_of("cmd.go") and not store.chunks_of("main.go")
     assert store.log.index("insert") < store.log.index("manifest-remove")
 
@@ -308,6 +311,7 @@ async def test_an_empty_scan_does_not_delete_the_whole_index(corpus):
     result = await run(corpus, store, rehash=True)
 
     assert result.manifests_removed == 0
+    assert result.removed_paths == (), "the paths must reflect the guard, not the diff"
     assert len(store.manifests()) == 3
 
 

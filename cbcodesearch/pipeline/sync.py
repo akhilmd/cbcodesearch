@@ -93,6 +93,12 @@ class SyncResult:
     #: exists to keep near zero.
     files_hashed: int = 0
     full_hash: bool = False
+    #: The diff's own detection, captured after the empty-scan guard. Unlike
+    #: `files_removed`, which also counts what the manifest sweep finds, these carry
+    #: exactly what the scan decided: the thing a harness can hold against `git diff`.
+    added_paths: tuple[str, ...] = ()
+    modified_paths: tuple[str, ...] = ()
+    removed_paths: tuple[str, ...] = ()
     files_reconciled: int = 0
     #: Handed over by the diff, then skipped by the manifest fast path: the shape a
     #: resumed pass takes.
@@ -233,6 +239,10 @@ async def sync_codebase(root: str | Path, settings: Settings, *,
             log.warning("%s: the scan found no files at all; keeping the index rather "
                         "than deleting %d files from it", collection, len(diff.removed))
             diff.removed = ()
+
+        result.added_paths = tuple(diff.added)
+        result.modified_paths = tuple(diff.modified)
+        result.removed_paths = tuple(diff.removed)
 
         log.info("sync %s: %s", resolved, diff.summary())
 
