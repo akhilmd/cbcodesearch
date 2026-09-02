@@ -402,6 +402,11 @@ class Lease:
     stage: str = ""
     files_done: int = 0
     files_total: int = 0
+    #: Embedding is the slow part of any pass, so files alone under-report progress: one
+    #: huge file can be minutes of "nothing moving". These let a *skipping* server (and
+    #: `status`) show vectorisation moving chunk by chunk.
+    chunks_seen: int = 0
+    embedded: int = 0
 
     def __post_init__(self) -> None:
         now = utc_now()
@@ -421,6 +426,8 @@ class Lease:
             "stage": self.stage,
             "filesDone": self.files_done,
             "filesTotal": self.files_total,
+            "chunksSeen": self.chunks_seen,
+            "embedded": self.embedded,
         }
 
     @classmethod
@@ -434,6 +441,8 @@ class Lease:
             stage=document.get("stage", ""),
             files_done=document.get("filesDone", 0),
             files_total=document.get("filesTotal", 0),
+            chunks_seen=document.get("chunksSeen", 0),
+            embedded=document.get("embedded", 0),
         )
 
 

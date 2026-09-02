@@ -46,7 +46,7 @@ from ..store import keys as k
 from ..store.couchbase import CouchbaseStore, NotIndexed, StoreError
 from ..store.lease import LeaseHeld, LeaseManager
 from ..store.schema import Lease
-from .indexer import IndexProgress
+from .indexer import IndexProgress, IndexResult, build_index
 from .sync import SyncResult, sync_codebase
 
 log = logging.getLogger(__name__)
@@ -139,15 +139,19 @@ def _safe_resolve(path: Path) -> Path | None:
 
 @dataclass
 class Run:
-    """One sync attempt, whatever became of it."""
+    """One sync or index attempt, whatever became of it."""
 
     path: str
-    result: SyncResult | None = None
-    #: This process was already syncing that codebase; the returned progress is its.
+    result: SyncResult | IndexResult | None = None
+    #: This process was already working on that codebase; the returned progress is its.
     joined: bool = False
     #: Another *process* holds the lease. Its own progress, for an honest report.
     holder: Lease | None = None
     progress: IndexProgress | None = None
+    #: The work continues after this call returned (a background index).
+    background: bool = False
+    #: The run itself failed. Kept as text, because the caller is a tool result.
+    error: str = ""
     duration_seconds: float = 0.0
 
     @property
@@ -155,16 +159,19 @@ class Run:
         return self.result is not None
 
     def summary(self) -> str:
+        if self.error:
+            return f"{self.path}: {self.error}"
         if self.result is not None:
             return f"{self.path}: {self.result.summary()}"
         if self.holder is not None:
             where = f"{self.holder.host} (pid {self.holder.pid})"
-            return (f"{self.path}: a sync is already running on {where}; "
+            return (f"{self.path}: a run is already in progress on {where}; "
                     f"{self.holder.stage}, {_fraction(self.holder)}")
         stage = self.progress.stage if self.progress else "starting"
         done = _fraction(self.progress) if self.progress else ""
-        return (f"{self.path}: a sync is already running in this server; {stage}"
-                + (f", {done}" if done else ""))
+        verb = "indexing started in the background" if self.background \
+            else "a run is already in progress in this server"
+        return f"{self.path}: {verb} ({stage})" + (f", {done}" if done else "")
 
 
 def _fraction(progress) -> str:
@@ -184,15 +191,24 @@ class Coordinator:
 
     def __init__(self, settings: Settings, *,
                  clients: Callable[[], Awaitable[tuple[CouchbaseStore, Any]]],
-                 sync: Callable[..., object] = sync_codebase) -> None:
+                 sync: Callable[..., object] = sync_codebase,
+                 index: Callable[..., object] = build_index) -> None:
         self.settings = settings
         self._clients = clients
         self._sync = sync
+        self._index = index
         self._running: dict[str, asyncio.Task] = {}
         self._progress: dict[str, IndexProgress] = {}
+        #: How a *background* run reports what became of it. A first index returns to its
+        #: caller long before it finishes, so the outcome, above all a failure, has
+        #: nowhere else to go; `status` reads this.
+        self._last: dict[str, Run] = {}
 
     def in_flight(self, path: str | Path) -> IndexProgress | None:
         return self._progress.get(str(k.resolve_root(path)))
+
+    def last_run(self, path: str | Path) -> Run | None:
+        return self._last.get(str(k.resolve_root(path)))
 
     async def sync(self, path: str | Path, *, rehash: bool = False,
                    on_progress: Callable[[IndexProgress], None] | None = None) -> Run:
@@ -205,48 +221,115 @@ class Coordinator:
         resolved = str(k.resolve_root(path))
         started = time.monotonic()
 
-        running = self._running.get(resolved)
-        if running is not None and not running.done():
+        joined = self._join(resolved, started)
+        if joined is not None:
             # §6.3: a timer tick during a manual sync is a no-op, not a second pass.
-            return Run(path=resolved, joined=True, progress=self._progress.get(resolved),
-                       duration_seconds=time.monotonic() - started)
+            return joined
 
-        task = asyncio.ensure_future(
-            self._run(resolved, rehash=rehash, on_progress=on_progress))
-        self._running[resolved] = task
+        async def work(store, embedder, report):
+            return await self._sync(resolved, self.settings, rehash=rehash,
+                                    store=store, embedder=embedder, on_progress=report)
+
+        task = self._start(resolved, work=work, stage="scanning", on_progress=on_progress)
         try:
             run = await task
         finally:
-            self._running.pop(resolved, None)
-            self._progress.pop(resolved, None)
+            self._release(resolved)
         run.duration_seconds = time.monotonic() - started
         return run
 
-    async def _run(self, resolved: str, *, rehash: bool,
+    async def index(self, path: str | Path, *, rebuild: bool = False,
+                    on_progress: Callable[[IndexProgress], None] | None = None) -> Run:
+        """Index a codebase for the first time, and **return without waiting**.
+
+        A first index is minutes to hours of embedding, so awaiting it would hold an
+        agent's tool call open for the whole run, the one thing §7.1 says this tool must
+        not do. The work continues on the event loop; `status` is how anyone finds out
+        where it got to, which is why the outcome is kept in `_last` rather than only
+        returned.
+        """
+        resolved = str(k.resolve_root(path))
+        started = time.monotonic()
+
+        joined = self._join(resolved, started)
+        if joined is not None:
+            return joined
+
+        async def work(store, embedder, report):
+            return await self._index(resolved, self.settings, rebuild=rebuild,
+                                     store=store, embedder=embedder, on_progress=report)
+
+        self._start(resolved, work=work, stage="indexing", on_progress=on_progress)
+        return Run(path=resolved, background=True, progress=self._progress.get(resolved),
+                   duration_seconds=time.monotonic() - started)
+
+    def _join(self, resolved: str, started: float) -> Run | None:
+        """Whether this process is already working on that codebase, sync or index alike.
+
+        One map for both, deliberately: a timer tick that lands during a *first index*
+        must join it, and keying the two separately would let them run together and fight
+        over the same manifests.
+        """
+        running = self._running.get(resolved)
+        if running is None or running.done():
+            return None
+        return Run(path=resolved, joined=True, progress=self._progress.get(resolved),
+                   duration_seconds=time.monotonic() - started)
+
+    def _start(self, resolved: str, *, work, stage: str,
+               on_progress: Callable[[IndexProgress], None] | None) -> asyncio.Task:
+        task = asyncio.ensure_future(
+            self._run(resolved, work=work, stage=stage, on_progress=on_progress))
+        self._running[resolved] = task
+        task.add_done_callback(lambda done: self._remember(resolved, done))
+        return task
+
+    def _remember(self, resolved: str, task: asyncio.Task) -> None:
+        """Record what became of a run, above all a background one, whose exception would
+        otherwise be collected in silence and never reach a user."""
+        if task.cancelled():
+            self._last[resolved] = Run(path=resolved, error="cancelled")
+            return
+        exception = task.exception()
+        if exception is not None:
+            log.error("run failed for %s: %s", resolved, exception)
+            self._last[resolved] = Run(path=resolved,
+                                       error=str(exception) or type(exception).__name__)
+        else:
+            self._last[resolved] = task.result()
+
+    def _release(self, resolved: str) -> None:
+        self._running.pop(resolved, None)
+        self._progress.pop(resolved, None)
+
+    async def _run(self, resolved: str, *, work, stage: str,
                    on_progress: Callable[[IndexProgress], None] | None) -> Run:
         store, embedder = await self._clients()
         collection = k.collection_name(resolved)
         leases = LeaseManager(store, collection)
         try:
-            async with leases.hold(stage="scanning") as handle:
+            async with leases.hold(stage=stage) as handle:
                 def report(progress: IndexProgress) -> None:
-                    # Into the lease document, so a server that *skips* this sync can say
+                    # Into the lease document, so a server that *skips* this run can say
                     # what is happening rather than pretending nothing is (§6.2). The
-                    # heartbeat is what persists it; this is just the live copy.
+                    # heartbeat persists it; this is just the live copy.
                     self._progress[resolved] = progress
                     handle.lease.stage = progress.stage
                     handle.lease.files_done = progress.files_done
                     handle.lease.files_total = progress.files_total
+                    handle.lease.chunks_seen = progress.chunks_seen
+                    handle.lease.embedded = progress.embedded
                     if on_progress is not None:
                         on_progress(progress)
 
-                result = await self._sync(resolved, self.settings, rehash=rehash,
-                                          store=store, embedder=embedder,
-                                          on_progress=report)
+                result = await work(store, embedder, report)
             return Run(path=resolved, result=result)
         except LeaseHeld as held:
             log.info("skipping %s: %s", resolved, held)
             return Run(path=resolved, holder=held.holder)
+        finally:
+            # A background run has no caller in `finally` to do this for it.
+            self._release(resolved)
 
 
 class Scheduler:

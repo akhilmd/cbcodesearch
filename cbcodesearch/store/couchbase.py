@@ -191,6 +191,8 @@ class CouchbaseStore:
         self._known: set[str] = set()
         #: Cached KV handles; the SDK builds a new one per call (see `collection`).
         self._handles: dict[str, Any] = {}
+        #: Resolved once from `system:nodes` (see `management_url`).
+        self._management_url: str | None = None
         #: collection -> partition id -> newest mutation token this process wrote there,
         #: so a prefix scan can be made consistent with our own writes.
         self._mutations: dict[str, dict[int, Any]] = {}
@@ -248,6 +250,22 @@ class CouchbaseStore:
     def keyspace(self, name: str) -> str:
         """Backticked `bucket`.`scope`.`collection` for SQL++."""
         return f"`{self.settings.bucket}`.`{self.settings.scope}`.`{name}`"
+
+    async def management_url(self) -> str:
+        """The cluster's management endpoint: configured, or derived from the cluster.
+
+        Derived, not declared: `system:nodes` reports each node's `name` as
+        `host:<management port>`, so there is no second address for a user to get wrong.
+        The explicit setting remains for networks where the address a node advertises is
+        not the one we can reach. Cached: it is a cluster-wide fact.
+        """
+        if self.settings.management_url:
+            return self.settings.management_url
+        if self._management_url is None:
+            rows = await self.query("SELECT RAW nodes FROM system:nodes")
+            name = next((str(row.get("name", "")) for row in rows if row.get("name")), "")
+            self._management_url = f"http://{name}" if name else ""
+        return self._management_url
 
     # -- collection lifecycle ----------------------------------------------------------
 

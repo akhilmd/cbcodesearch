@@ -87,6 +87,10 @@ KEYSPACE_POLL_SECONDS = 0.5
 #: builder polls the same index states we do, so a loser simply waits for the winner.
 DDL_LEASE_WAIT_SECONDS = 60.0
 
+#: The index service's status endpoint is a progress *nicety*: never let it hold up a
+#: status report that is otherwise ready to print.
+INDEX_STATUS_TIMEOUT = 3.0
+
 ONLINE = "online"
 
 #: Plans this process has already asserted on, as `(collection, key)`. Process-wide rather
@@ -183,6 +187,27 @@ ARMS = {DENSE_INDEX: dense_arm, SPARSE_INDEX: sparse_arm}
 
 
 @dataclass(frozen=True)
+class BuildProgress:
+    """How far one index's build has got, as the index service sees it."""
+
+    name: str
+    status: str = ""
+    percent: int = 0
+
+    @property
+    def ready(self) -> bool:
+        return self.status.lower() == "ready"
+
+    def describe(self) -> str:
+        """`online` once it is ready; otherwise the percentage, which is the whole point
+        of asking the index service instead of `system:indexes`."""
+        if self.ready:
+            return "online"
+        label = self.status.lower() or "building"
+        return f"{label} {self.percent}%"
+
+
+@dataclass(frozen=True)
 class BuildOutcome:
     """What `ensure()` did. `created` and `built` are separate because the common case (a
     re-index of an already-indexed codebase) creates and builds nothing, and reporting that
@@ -254,6 +279,44 @@ class IndexManager:
                               "scope": self.store.settings.scope,
                               "collection": self.collection})
         return {row["name"]: row["state"] for row in rows}
+
+    async def build_progress(self) -> dict[str, BuildProgress]:
+        """`{index name: BuildProgress}`: how far each build has actually got.
+
+        `system:indexes` answers *whether* an index is online, never how close it is, and
+        a BHIVE build over a real corpus looks identical from there for minutes. The index
+        service publishes the percentage, so this reads it: one GET, and failing to reach
+        it degrades to "no percentage" rather than breaking status.
+        """
+        import httpx
+
+        base = await self.store.management_url()
+        if not base:
+            return {}
+        settings = self.store.settings
+        try:
+            async with httpx.AsyncClient(timeout=INDEX_STATUS_TIMEOUT) as client:
+                response = await client.get(
+                    f"{base.rstrip('/')}/indexStatus",
+                    auth=(settings.username, settings.password))
+                response.raise_for_status()
+                payload = response.json()
+        except Exception as exc:  # noqa: BLE001 - progress is a nicety, never a blocker
+            log.debug("could not read index build progress: %s", exc)
+            return {}
+
+        progress: dict[str, BuildProgress] = {}
+        for entry in payload.get("indexes") or ():
+            if (entry.get("bucket"), entry.get("scope"), entry.get("collection")) != (
+                    settings.bucket, settings.scope, self.collection):
+                continue
+            name = entry.get("indexName") or entry.get("index") or ""
+            if name:
+                progress[name] = BuildProgress(
+                    name=name,
+                    status=str(entry.get("status", "")),
+                    percent=int(entry.get("progress", 0) or 0))
+        return progress
 
     async def servability(self, *, dimension: int, verify: bool = True) -> Servability:
         """Which arms are online *and* actually served by their index.

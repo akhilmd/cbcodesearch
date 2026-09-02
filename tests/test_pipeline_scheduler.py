@@ -239,7 +239,7 @@ async def test_the_joined_caller_is_told_how_far_along_the_run_is(tmp_path):
 
     assert second.progress is not None
     assert "3/9 files" in second.summary()
-    assert "already running in this server" in second.summary()
+    assert "already in progress in this server" in second.summary()
     await first
 
 
@@ -298,7 +298,7 @@ async def test_another_process_holding_the_lease_is_reported_not_raised(tmp_path
 
     assert not run.ran and run.holder is not None
     assert calls == [], "we synced anyway while another server held the lease"
-    assert "already running on laptop" in run.summary()
+    assert "already in progress on laptop" in run.summary()
     assert "312/1204 files" in run.summary()
 
 
@@ -537,4 +537,4 @@ def test_a_run_that_happened_reports_the_sync_summary():
 
 
 def test_a_joined_run_with_no_progress_yet_still_says_something():
-    assert "already running" in Run(path="/repo", joined=True).summary()
+    assert "already in progress" in Run(path="/repo", joined=True).summary()
