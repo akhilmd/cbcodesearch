@@ -43,7 +43,7 @@ from urllib.parse import unquote, urlparse
 
 from ..config import Settings
 from ..store import keys as k
-from ..store.couchbase import CouchbaseStore, NotIndexed, StoreError
+from ..store.couchbase import CollectionNotFound, CouchbaseStore, NotIndexed, StoreError
 from ..store.lease import LeaseHeld, LeaseManager
 from ..store.schema import Lease
 from .indexer import IndexProgress, IndexResult, build_index
@@ -233,6 +233,13 @@ class Coordinator:
         task = self._start(resolved, work=work, stage="scanning", on_progress=on_progress)
         try:
             run = await task
+        except CollectionNotFound:
+            # The run takes the sync lease before it reads `__meta__`, and the lease is a
+            # document in the very collection a never-indexed codebase does not have. So
+            # the "was this ever indexed" answer arrives here, from the lease, rather than
+            # from the gate that is meant to give it. Same answer either way: callers that
+            # build a first index (`_index_one`, `sync_all`, `tick`) catch `NotIndexed`.
+            raise NotIndexed(resolved) from None
         finally:
             self._release(resolved)
         run.duration_seconds = time.monotonic() - started
@@ -254,6 +261,19 @@ class Coordinator:
         joined = self._join(resolved, started)
         if joined is not None:
             return joined
+
+        # The lease needs a collection to write its document into, but a first index is
+        # exactly the case where the collection does not exist yet; `sync` never hits
+        # this because it only runs on an already-indexed codebase. Creating it here is
+        # safe under a race: create_collection treats CollectionAlreadyExistsException as
+        # success, the existing answer to "two servers reached this at once".
+        store, _ = await self._clients()
+        collection = k.collection_name(resolved)
+        try:
+            await store.create_collection(collection)
+        except Exception as exc:  # noqa: BLE001 - reported on the Run, not raised
+            return Run(path=resolved, error=f"could not create the collection ({exc})",
+                       duration_seconds=time.monotonic() - started)
 
         async def work(store, embedder, report):
             return await self._index(resolved, self.settings, rebuild=rebuild,

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 from .store import keys as k
 from .store.couchbase import CouchbaseStore
@@ -31,6 +32,14 @@ from .store.indexes import ALL_INDEXES, ONLINE, VECTOR_INDEXES, BuildProgress, I
 from .store.schema import Lease, Meta, SyncState
 
 log = logging.getLogger(__name__)
+
+#: A lease outlives its holder by design (P6: TTL, not liveness), up to ten minutes by
+#: default before another server retries. Correct and safe, but a status report that
+#: cannot tell "actively working" from "orphaned, waiting out the TTL" is as good as wrong
+#: to whoever reads it. A holder healthy enough to do anything heartbeats every 30s
+#: (`DEFAULT_HEARTBEAT_SECONDS`); missing three in a row is a real signal, not a
+#: scheduling hiccup on a busy machine.
+STALE_LEASE_SECONDS = 90.0
 
 
 @dataclass
@@ -117,8 +126,21 @@ class CodebaseStatus:
                 f"{state}")
 
 
+def _seconds_since(timestamp: str) -> float | None:
+    if not timestamp:
+        return None
+    try:
+        when = datetime.fromisoformat(timestamp)
+    except ValueError:  # pragma: no cover - a hand-edited or foreign document
+        return None
+    return (datetime.now(UTC) - when).total_seconds()
+
+
 def _live(lease: Lease) -> str:
-    """A run in flight, described by whatever it has actually published.
+    """A run in flight, described by whatever it has actually published, or, when the
+    heartbeat has gone quiet, described as what it is: a holder that most likely died
+    without releasing, not one still working (P6: the lease outlives a dead holder by
+    design, but a status report must not read that as progress).
 
     Chunks come before files because embedding is what the wait is made of: on a large
     file, files-done can sit still for minutes while chunks climb steadily.
@@ -131,7 +153,13 @@ def _live(lease: Lease) -> str:
     elif lease.files_done:
         parts.append(f"{lease.files_done} files")
     where = f" on {lease.host}" if lease.host else ""
-    return f"{', '.join(parts)}{where} (pid {lease.pid})"
+    report = f"{', '.join(parts)}{where} (pid {lease.pid})"
+
+    age = _seconds_since(lease.heartbeat_at)
+    if age is not None and age > STALE_LEASE_SECONDS:
+        report += (f". STALE: no heartbeat for {age:.0f}s, likely dead; "
+                   f"the next sync attempt takes over once its lease expires")
+    return report
 
 
 async def status_for(store: CouchbaseStore, meta: Meta, *, error: str = "",

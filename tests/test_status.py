@@ -14,9 +14,16 @@ wrong answer an agent would act on:
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 from cbcodesearch.status import CodebaseStatus, render_all
 from cbcodesearch.store.indexes import BuildProgress
 from cbcodesearch.store.schema import Lease, SyncState
+
+
+def ago(seconds: float) -> str:
+    return (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat(
+        timespec="milliseconds").replace("+00:00", "Z")
 
 
 def status(**overrides) -> CodebaseStatus:
@@ -131,6 +138,30 @@ def test_a_run_in_flight_is_reported_with_its_chunk_progress():
 def test_a_lease_with_nothing_published_yet_still_says_something():
     busy = status(lease=Lease(holder="me"))
     assert "starting" in busy.one_line()
+
+
+def test_a_fresh_heartbeat_reads_as_working_not_stale():
+    fresh = status(lease=Lease(holder="me", heartbeat_at=ago(5)))
+    assert "STALE" not in fresh.one_line()
+
+
+def test_a_lease_whose_holder_died_reads_as_stale_not_as_progress():
+    """Found live: a background index survived its client but not the server process that
+    hosted it, and the lease it never released kept reporting the same frozen numbers for
+    the rest of its ten-minute TTL. A number that never moves and never says so is worse
+    than an honest 'this is probably dead'."""
+    orphaned = status(lease=Lease(holder="66916@host", heartbeat_at=ago(240),
+                                  stage="indexing", chunks_seen=1326, embedded=1280))
+    line = orphaned.one_line()
+    assert "STALE" in line and "1280/1326" in line, "still show what it got to"
+
+
+def test_staleness_is_judged_by_the_heartbeat_not_the_start_time():
+    """A long index is not stale just because it started a while ago; only a heartbeat that
+    has gone quiet says the holder is no longer there."""
+    long_running = status(lease=Lease(holder="me", started_at=ago(500),
+                                      heartbeat_at=ago(5)))
+    assert "STALE" not in long_running.one_line()
 
 
 # -- failures and warnings -----------------------------------------------------------------

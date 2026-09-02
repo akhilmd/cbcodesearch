@@ -181,16 +181,22 @@ def _fake_lease(monkeypatch):
     FakeLeaseManager.published = None
 
 
+class _Store:
+    """A store stub with just enough surface for the coordinator's index path:
+    `create_collection` is called before the lease (see FakeCreatingStore's tests for
+    the case where it matters on its own)."""
+
+    async def create_collection(self, name):
+        return True
+
+
 async def _clients():
     """The shared `(store, embedder)` a Coordinator awaits per run."""
-    return object(), object()
+    return _Store(), object()
 
 
 def coordinator(sync, index=None, **kwargs) -> Coordinator:
-    async def clients():
-        return object(), object()
-
-    return Coordinator(settings(**kwargs), clients=clients, sync=sync,
+    return Coordinator(settings(**kwargs), clients=_clients, sync=sync,
                        index=index or indexer())
 
 
@@ -694,3 +700,78 @@ async def test_indexing_releases_the_path_when_it_finishes(tmp_path):
     assert coord.in_flight(tmp_path) is None
     second = await coord.index(tmp_path)
     assert second.background and not second.joined
+
+
+# -- creating the collection before the lease (found by the live MCP rehearsal) ------------
+
+
+async def _pair(store):
+    return store, object()
+
+
+class FakeCreatingStore:
+    """A first index has no collection yet, and `LeaseManager.acquire` needs one to write
+    its document into. `sync` never hits this: it only runs on an already-indexed codebase.
+    `created` records whether this ran before the lease."""
+
+    def __init__(self, *, fails: Exception | None = None):
+        self.fails = fails
+        self.created: list[str] = []
+
+    async def create_collection(self, name):
+        if self.fails:
+            raise self.fails
+        self.created.append(name)
+        return True
+
+
+async def test_the_collection_is_created_before_the_lease_is_attempted(tmp_path):
+    """The live bug: `index()` handed straight to `_run`, whose lease tried to write into a
+    collection that did not exist yet. Every first index failed instantly with
+    'collection ... does not exist', indistinguishable from never having tried."""
+    from cbcodesearch.store import keys as k
+
+    store = FakeCreatingStore()
+    coord = Coordinator(settings(), clients=lambda: _pair(store), sync=syncer(),
+                        index=indexer())
+
+    run = await coord.index(tmp_path)
+
+    assert store.created == [k.collection_name(tmp_path)]
+    assert run.background and not run.error
+
+
+async def test_a_collection_that_cannot_be_created_fails_the_run_not_the_caller(tmp_path):
+    """The one failure this step must not paper over: if the store is unreachable, `status`
+    needs something to report, not a run that vanishes without a trace."""
+    store = FakeCreatingStore(fails=RuntimeError("could not reach the bucket"))
+    coord = Coordinator(settings(), clients=lambda: _pair(store), sync=syncer(),
+                        index=indexer())
+
+    run = await coord.index(tmp_path)
+
+    assert not run.background and "could not reach the bucket" in run.error
+
+
+async def test_syncing_a_codebase_with_no_collection_reports_it_as_not_indexed(
+        store, tmp_path, monkeypatch):
+    """The other half of the same bug, and why it needs both a live store and a real lease.
+
+    `_index_one` calls `sync` on every root speculatively and reads `NotIndexed` as "build
+    this one instead". But `_run` takes the sync lease before the run reads `__meta__`, and
+    the lease writes into the collection a never-indexed codebase does not have, so the
+    real store raised `CollectionNotFound` from underneath the gate meant to answer this.
+    Nothing caught it, and every first index through the MCP tool failed.
+
+    Neither fake in this module can see that: `FakeLeaseManager` is autouse, so the lease
+    never touches a collection, and `FakeCreatingStore` states the assumption that was
+    wrong ("`sync` never hits this: it only runs on an already-indexed codebase"). So this
+    one test puts the real `LeaseManager` back and runs it against the cluster.
+    """
+    from cbcodesearch.store.lease import LeaseManager
+
+    monkeypatch.setattr("cbcodesearch.pipeline.scheduler.LeaseManager", LeaseManager)
+    coord = Coordinator(store.settings, clients=lambda: _pair(store), sync=syncer())
+
+    with pytest.raises(NotIndexed):
+        await coord.sync(tmp_path)
