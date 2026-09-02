@@ -271,6 +271,63 @@ async def test_live_search_over_the_real_transport(tmp_path):
     assert "dense+sparse" in text
 
 
+async def test_live_a_short_name_in_subtree_selects_the_codebase(tmp_path):
+    """The verbatim call shape that failed in the first real session (MB-73691, findings
+    2026-09-02): no `codebase`, several codebases indexed, `subtree` carrying the repo's
+    folder name. Replayed over the real transport, it must now search that codebase
+    instead of erroring "pass `codebase`"."""
+    import pytest
+
+    env_file = REPO / ".env.local"
+    if not env_file.is_file():
+        pytest.skip("no .env.local on this machine")
+
+    from cbcodesearch.config import load_settings
+    from cbcodesearch.search.hybrid import indexed_codebases
+    from cbcodesearch.store.couchbase import CouchbaseStore
+
+    settings = load_settings(env_file=str(env_file))
+    store = CouchbaseStore(settings)
+    try:
+        await store.open()
+        indexed = await indexed_codebases(store)
+    except Exception:  # noqa: BLE001 - no cluster is a skip, not a failure
+        indexed = []
+    finally:
+        await store.close()
+    if len(indexed) < 2:
+        pytest.skip("needs several indexed codebases, or no `path` would resolve anyway")
+    names = [meta.codebase_path.rsplit("/", 1)[-1] for meta in indexed]
+    unique = [(meta, name) for meta, name in zip(indexed, names, strict=True)
+              if names.count(name) == 1]
+    if not unique:
+        pytest.skip("no indexed codebase has a unique folder name to replay with")
+    target, name = unique[0]
+
+    errlog_path = tmp_path / "stderr.log"
+    with errlog_path.open("w+") as errlog:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "cbcodesearch", "--env-file", str(env_file), "serve"],
+            cwd=str(REPO),
+            env=dict(os.environ),
+        )
+        async with (
+            stdio_client(params, errlog=errlog) as (read, write),
+            ClientSession(read, write) as client,
+        ):
+            await client.initialize()
+            result = await client.call_tool("search", {
+                "query": "initialization and configuration",
+                "subtree": name,
+                "limit": 5,
+            })
+
+    text = result.content[0].text
+    assert result.is_error is not True, text
+    assert target.codebase_path in text  # it searched the codebase the name denotes
+
+
 def test_build_server_works_without_any_configuration():
     """No Couchbase, no Ollama, no env: constructing the server must still succeed, or
     `doctor` could never run against a broken stack."""

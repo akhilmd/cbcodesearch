@@ -499,20 +499,134 @@ async def indexed_codebases(store: CouchbaseStore) -> list:
     return sorted(found, key=lambda meta: meta.codebase_path)
 
 
-async def resolve_codebase(store: CouchbaseStore, path: str | None) -> str:
-    """An explicit `codebase` wins; otherwise "the" codebase, if there is exactly one (§7.1).
+def is_explicit_path(path: str) -> bool:
+    """A real filesystem route rather than a short name: absolute, `~`- or `.`-relative.
 
-    Zero and several are both errors that say what to do, because the caller is an agent:
-    told nothing, it concludes the code does not exist and acts on that.
+    Everything else names an indexed codebase and is never resolved against the server's
+    cwd: an MCP server's cwd is wherever the client launched it, and a name that silently
+    means a different directory per client is worse than an error.
     """
-    if path:
+    return path.startswith(("/", "~", "."))
+
+
+def match_codebases(indexed: list, name: str) -> list:
+    """The indexed codebases a short name denotes, from the most precise tier that matches.
+
+    Tiers keep "bhive" unambiguous the day `bhive-tools` is indexed: exact folder name,
+    then whole-segment path suffix (`couchbase/bhive`), then plain substring. Case is
+    folded (agents inflect names freely; a unique match is a unique match), but a tie
+    within a tier stays an error at the caller, never a guess.
+    """
+    wanted = k.nfc(name).strip("/").casefold()
+    paths = [(meta, k.nfc(meta.codebase_path).casefold()) for meta in indexed]
+    for tier in (
+        lambda p: p.rsplit("/", 1)[-1] == wanted,
+        lambda p: p.endswith("/" + wanted),
+        lambda p: wanted in p,
+    ):
+        found = [meta for meta, p in paths if tier(p)]
+        if found:
+            return found
+    return []
+
+
+def _basename_example(indexed: list) -> str:
+    """A short name that would actually work, for teaching in error text."""
+    names = [meta.codebase_path.rsplit("/", 1)[-1] for meta in indexed]
+    for meta, name in zip(indexed, names, strict=True):
+        if names.count(name) == 1:
+            return name
+    return indexed[0].codebase_path
+
+
+def _no_match_error(indexed: list, name: str) -> SearchError:
+    if not indexed:
+        return SearchError("nothing is indexed on this machine yet: call index "
+                           "with the repository's absolute path first")
+    listing = ", ".join(meta.codebase_path for meta in indexed)
+    return SearchError(f'"{name}" does not name an indexed codebase. Indexed here: '
+                       f'{listing}. Pass an absolute path or a unique folder name.')
+
+
+def _ambiguous_error(matches: list, name: str) -> SearchError:
+    listing = ", ".join(meta.codebase_path for meta in matches)
+    return SearchError(f'"{name}" names {len(matches)} indexed codebases: {listing}. '
+                       f'Pass more of the path to say which one.')
+
+
+def match_one(indexed: list, name: str):
+    """The single codebase a short name denotes, or None when it names none.
+
+    Several matches raise rather than guess: acting on the wrong codebase is worse than
+    asking again.
+    """
+    matches = match_codebases(indexed, name)
+    if len(matches) > 1:
+        raise _ambiguous_error(matches, name)
+    return matches[0] if matches else None
+
+
+async def resolve_codebase(store: CouchbaseStore, path: str | None) -> str:
+    """An explicit path wins; a short name resolves against the registry; no `codebase`
+    means "the" codebase, if exactly one is indexed (§7.1).
+
+    Short names are the grammar agents use: the first real session reached for `"bhive"`,
+    not the absolute path (findings 2026-09-02). Zero and several are both errors that say
+    what to do: told nothing, an agent concludes the code does not exist and acts on that.
+    """
+    if path and is_explicit_path(path):
         return path
     indexed = await indexed_codebases(store)
+    if path:
+        found = match_one(indexed, path)
+        if found is None:
+            raise _no_match_error(indexed, path)
+        return found.codebase_path
     if len(indexed) == 1:
         return indexed[0].codebase_path
     if not indexed:
-        raise SearchError("nothing is indexed on this machine yet: call index "
-                          "with the repository's absolute path first")
+        raise _no_match_error(indexed, "")
     listing = ", ".join(meta.codebase_path for meta in indexed)
-    raise SearchError(f"{len(indexed)} codebases are indexed; pass `codebase` to say which "
-                      f"one: {listing}")
+    raise SearchError(f'{len(indexed)} codebases are indexed; pass `codebase` to say which '
+                      f'one; the repo folder name is enough (e.g. '
+                      f'codebase="{_basename_example(indexed)}"): {listing}')
+
+
+async def resolve_search_target(store: CouchbaseStore, path: str | None,
+                                subtree: str = "") -> tuple[str, str]:
+    """The codebase to search and the subtree filter that remains after resolving it.
+
+    Covers the one call shape `resolve_codebase` cannot: no `codebase`, several codebases,
+    and a `subtree` whose first segment names one of them, the natural way an agent says
+    "search the bhive codebase" (the verbatim first call of the first real session).
+    Reinterpreting it is strictly compatible: without a `codebase` that call always errored.
+    Only the exact-folder-name tier applies; a subtree filter that merely *contains* a
+    codebase's name far more likely means the subtree.
+    """
+    if path:
+        return await resolve_codebase(store, path), subtree
+    try:
+        return await resolve_codebase(store, None), subtree
+    except SearchError:
+        if not subtree:
+            raise
+        first, _, rest = k.nfc(subtree).strip("/").partition("/")
+        wanted = first.casefold()
+        matches = [meta for meta in await indexed_codebases(store)
+                   if k.nfc(meta.codebase_path).casefold().rsplit("/", 1)[-1] == wanted]
+        if len(matches) == 1:
+            return matches[0].codebase_path, rest
+        raise
+
+
+async def resolve_indexed_path(store: CouchbaseStore, path: str) -> str:
+    """`codebase` as the registry knows it: explicit paths pass through, short names must
+    name exactly one indexed codebase. For the tools that *operate on* an existing index
+    (sync, `delete`), where a name matching nothing is a wrong target, not a first run."""
+    if is_explicit_path(path):
+        return path
+    indexed = await indexed_codebases(store)
+    found = match_one(indexed, path)
+    if found is None:
+        raise _no_match_error(indexed, path)
+    return found.codebase_path

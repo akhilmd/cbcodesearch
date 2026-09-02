@@ -68,6 +68,10 @@ def index_main(codebases: list[str], settings, *, rebuild: bool = False,
             return _index_failed(interactive, "pass a codebase, or set CBCODESEARCH_ROOTS")
 
     async def run():
+        from pathlib import Path
+
+        from .search.hybrid import is_explicit_path, resolve_indexed_path
+
         store, embedder = CouchbaseStore(settings), OllamaEmbedder(settings)
 
         async def clients():
@@ -79,9 +83,15 @@ def index_main(codebases: list[str], settings, *, rebuild: bool = False,
         # one-line error.
         try:
             await store.open()
+            paths = []
+            for codebase in codebases:
+                if is_explicit_path(codebase) or Path(codebase).is_dir():
+                    paths.append(codebase)
+                else:
+                    paths.append(await resolve_indexed_path(store, codebase))
             coordinator = Coordinator(settings, clients=clients)
-            synced = SyncReport(unindexed=list(codebases)) if rebuild else await sync_all(
-                coordinator, codebases, rehash=rehash, on_progress=show)
+            synced = SyncReport(unindexed=list(paths)) if rebuild else await sync_all(
+                coordinator, paths, rehash=rehash, on_progress=show)
             built = []
             for path in synced.unindexed:
                 await embedder.open()
@@ -151,11 +161,14 @@ def search_main(query: str, codebase: str, settings, *, limit: int = 10,
     from .store.couchbase import CouchbaseStore, StoreError
 
     async def run():
+        from .search.hybrid import resolve_codebase
+
         store, embedder = CouchbaseStore(settings), OllamaEmbedder(settings)
         await store.open()
         try:
             await embedder.open()
-            return await search(query, root=codebase, settings=settings, store=store,
+            root = await resolve_codebase(store, codebase)
+            return await search(query, root=root, settings=settings, store=store,
                                 embedder=embedder, limit=limit, compact=compact,
                                 subtree=subtree, include=include)
         finally:
@@ -214,15 +227,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_index = sub.add_parser("index", help="index codebases, or sync ones already indexed")
     p_index.add_argument("codebases", nargs="*", metavar="codebase",
-                         help="a directory to index or sync; none means every "
-                              "CBCODESEARCH_ROOTS entry")
+                         help="absolute path, or the folder name of an indexed codebase; "
+                              "none means every CBCODESEARCH_ROOTS entry")
     p_index.add_argument("--rebuild", action="store_true", help="drop and rebuild")
     p_index.add_argument("--rehash", action="store_true",
                          help="re-hash every file instead of trusting size and mtime")
 
     p_search = sub.add_parser("search", help="search an indexed codebase")
     p_search.add_argument("query")
-    p_search.add_argument("--codebase")
+    p_search.add_argument("--codebase", help="absolute path or folder name; default: cwd")
     p_search.add_argument("--subtree", default="",
                           help="restrict to a subtree, e.g. packages/core/")
     p_search.add_argument("--include", action="append", default=[], metavar="EXT",
@@ -290,10 +303,13 @@ def delete_main(codebase: str, settings) -> int:
     from .store.couchbase import CouchbaseStore, StoreError
 
     async def run() -> int:
+        from .search.hybrid import resolve_indexed_path
+
         store = CouchbaseStore(settings)
         await store.open()
         try:
-            collection = k.collection_name(k.resolve_root(codebase))
+            resolved = await resolve_indexed_path(store, codebase)
+            collection = k.collection_name(k.resolve_root(resolved))
             if not await store.drop_collection(collection):
                 print(f"{codebase} was not indexed on this machine; nothing to delete.")
                 return 0

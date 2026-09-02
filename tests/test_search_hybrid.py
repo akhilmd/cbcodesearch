@@ -31,6 +31,8 @@ from cbcodesearch.search.hybrid import (
     like_prefix,
     local_rrf,
     resolve_codebase,
+    resolve_indexed_path,
+    resolve_search_target,
     search,
     single_arm_statement,
     snippet_of,
@@ -496,6 +498,141 @@ async def test_one_unreadable_meta_does_not_hide_the_rest():
     store = RegistryStore({"code_aa": KeyError("codebasePath"),
                            "code_bb": meta_for("/repo")})
     assert await resolve_codebase(store, None) == "/repo"
+
+
+# -- short names (step 7.0a): the grammar agents actually use --------------------------------
+
+
+def workspace_store() -> RegistryStore:
+    """A registry shaped like the first dogfood workspace: six roots, one cluster."""
+    return RegistryStore({
+        "code_aa": meta_for("/w/goproj/src/github.com/couchbase/bhive"),
+        "code_bb": meta_for("/w/goproj/src/github.com/couchbase/indexing"),
+        "code_cc": meta_for("/w/goproj/src/github.com/couchbase/nitro"),
+        "code_dd": meta_for("/w/magma"),
+    })
+
+
+async def test_a_unique_folder_name_resolves_to_its_codebase():
+    store = workspace_store()
+    assert (await resolve_codebase(store, "bhive")
+            == "/w/goproj/src/github.com/couchbase/bhive")
+
+
+async def test_a_folder_name_is_matched_case_insensitively():
+    assert (await resolve_codebase(workspace_store(), "BHive")
+            == "/w/goproj/src/github.com/couchbase/bhive")
+
+
+async def test_a_path_suffix_resolves_when_the_basename_alone_would_not():
+    assert (await resolve_codebase(workspace_store(), "couchbase/nitro")
+            == "/w/goproj/src/github.com/couchbase/nitro")
+
+
+async def test_a_unique_substring_is_the_last_resort():
+    assert await resolve_codebase(workspace_store(), "magm") == "/w/magma"
+
+
+async def test_an_exact_basename_beats_a_mere_substring():
+    """`bhive` must stay unambiguous the day `bhive-tools` is indexed."""
+    store = RegistryStore({"code_aa": meta_for("/w/bhive"),
+                           "code_bb": meta_for("/w/bhive-tools")})
+    assert await resolve_codebase(store, "bhive") == "/w/bhive"
+
+
+async def test_an_ambiguous_name_is_an_error_that_names_the_candidates():
+    store = RegistryStore({"code_aa": meta_for("/laptop/one/repo"),
+                           "code_bb": meta_for("/laptop/two/repo")})
+    with pytest.raises(SearchError) as raised:
+        await resolve_codebase(store, "repo")
+    assert "/laptop/one/repo" in str(raised.value)
+    assert "/laptop/two/repo" in str(raised.value)
+
+
+async def test_a_name_matching_nothing_lists_what_is_indexed():
+    with pytest.raises(SearchError) as raised:
+        await resolve_codebase(workspace_store(), "plasma")
+    assert "does not name an indexed codebase" in str(raised.value)
+    assert "/w/magma" in str(raised.value)
+
+
+async def test_the_several_indexed_error_teaches_the_short_form():
+    with pytest.raises(SearchError) as raised:
+        await resolve_codebase(workspace_store(), None)
+    assert 'codebase="bhive"' in str(raised.value)
+
+
+async def test_a_lone_subtree_naming_a_codebase_selects_it():
+    """The verbatim first call of the first real session (MB-73691): no `codebase`,
+    `subtree="bhive"`, six codebases indexed. It errored then; it resolves now."""
+    root, prefix = await resolve_search_target(workspace_store(), None,
+                                               subtree="bhive")
+    assert root == "/w/goproj/src/github.com/couchbase/bhive"
+    assert prefix == ""
+
+
+async def test_the_rest_of_a_reinterpreted_prefix_stays_a_subtree_filter():
+    root, prefix = await resolve_search_target(workspace_store(), None,
+                                               subtree="bhive/cmd/tools")
+    assert root == "/w/goproj/src/github.com/couchbase/bhive"
+    assert prefix == "cmd/tools"
+
+
+async def test_a_prefix_that_names_no_codebase_reraises_the_pick_one_error():
+    with pytest.raises(SearchError) as raised:
+        await resolve_search_target(workspace_store(), None, subtree="cmd/tools")
+    assert "pass `codebase`" in str(raised.value)
+
+
+async def test_with_a_single_codebase_the_prefix_is_never_reinterpreted():
+    """One codebase indexed: the bare call resolves fine, so a prefix that happens to equal
+    the repo's folder name must stay what the caller said: a subtree filter."""
+    store = RegistryStore({"code_aa": meta_for("/w/bhive")})
+    root, prefix = await resolve_search_target(store, None, subtree="bhive")
+    assert root == "/w/bhive"
+    assert prefix == "bhive"
+
+
+async def test_an_explicit_path_keeps_its_prefix_verbatim():
+    root, prefix = await resolve_search_target(workspace_store(), "/w/magma",
+                                               subtree="docs")
+    assert (root, prefix) == ("/w/magma", "docs")
+
+
+async def test_resolve_indexed_path_accepts_a_short_name():
+    assert await resolve_indexed_path(workspace_store(), "nitro") \
+        == "/w/goproj/src/github.com/couchbase/nitro"
+
+
+async def test_resolve_indexed_path_passes_an_explicit_path_through():
+    assert await resolve_indexed_path(workspace_store(), "/anywhere") == "/anywhere"
+
+
+async def test_resolve_indexed_path_rejects_a_name_matching_nothing():
+    with pytest.raises(SearchError):
+        await resolve_indexed_path(workspace_store(), "plasma")
+
+
+async def test_a_suffix_matches_whole_segments_not_string_tails():
+    """`couchbase/nitro` must not also mean `mycouchbase/nitro`: the tier is a path suffix,
+    and paths are made of segments."""
+    store = RegistryStore({"code_aa": meta_for("/w/couchbase/nitro"),
+                           "code_bb": meta_for("/w/mycouchbase/nitro")})
+    assert await resolve_codebase(store, "couchbase/nitro") == "/w/couchbase/nitro"
+
+
+async def test_a_dot_relative_path_is_explicit_not_a_short_name():
+    """`./repo` is a filesystem route: passed through untouched, never matched against the
+    registry, even when the registry could claim it."""
+    assert await resolve_codebase(workspace_store(), "./bhive") == "./bhive"
+
+
+async def test_an_ambiguous_prefix_is_not_guessed():
+    store = RegistryStore({"code_aa": meta_for("/laptop/one/repo"),
+                           "code_bb": meta_for("/laptop/two/repo")})
+    with pytest.raises(SearchError) as raised:
+        await resolve_search_target(store, None, subtree="repo")
+    assert "pass `codebase`" in str(raised.value)
 
 
 # -- client-side fusion (step 5.3) -----------------------------------------------------------

@@ -198,34 +198,46 @@ def format_search_result(result, *, filtered: bool = False) -> str:
 async def _meta_for(store, path: str):
     """The `__meta__` of one codebase, or None when this machine has not indexed it.
 
-    Matched on the *resolved* path, so `~/repo`, `repo/.` and a symlinked route all find
-    the same collection rather than reporting "not indexed" at a path that plainly is.
+    An explicit path is matched *resolved*, so `~/repo`, `repo/.` and a symlinked route
+    all find the same collection instead of reporting "not indexed". A short name resolves
+    against the registry ("bhive"); one naming several codebases is an error rather than a
+    guess, but one naming none returns None: for a status call, "not indexed" is an
+    answer, not a failure.
     """
-    from .search.hybrid import indexed_codebases
+    from .search.hybrid import indexed_codebases, is_explicit_path, match_one
 
+    indexed = await indexed_codebases(store)
+    if not is_explicit_path(path):
+        return match_one(indexed, path)
     try:
         wanted = str(k.resolve_root(path))
     except OSError:
         return None
-    for meta in await indexed_codebases(store):
+    for meta in indexed:
         if meta.codebase_path == wanted:
             return meta
     return None
 
 
-def _index_targets(runtime, codebase: str | None) -> list[Path]:
+async def _index_targets(runtime, codebase: str | None) -> list[Path]:
     """The directories `index` acts on: the named one, or every workspace root."""
+    from .search.hybrid import is_explicit_path, resolve_indexed_path
+
     if codebase is None:
         roots = list(runtime.roots.current())
         if not roots:
             raise ToolError("cbcodesearch: nothing to index. This server has no workspace roots: "
                             "pass an absolute path, or set CBCODESEARCH_ROOTS.")
         return roots
-    target = Path(codebase).expanduser()
-    if not target.is_dir():
-        raise ToolError(f"cbcodesearch: no such directory: {codebase}. Pass the codebase's "
-                        f"absolute path.")
-    return [target]
+    if is_explicit_path(codebase):
+        target = Path(codebase).expanduser()
+        if not target.is_dir():
+            raise ToolError(f"cbcodesearch: no such directory: {codebase}. Pass the codebase's "
+                            f"absolute path.")
+        return [target]
+    # A short name can only mean a codebase that is already indexed.
+    store, _ = await runtime.clients()
+    return [Path(await resolve_indexed_path(store, codebase))]
 
 
 async def _index_one(runtime, target: Path, *, rehash: bool):
@@ -380,25 +392,25 @@ def build_server(settings: Settings | None = None) -> MCPServer:
 
         Args:
             query: what you are looking for, as natural language or an identifier.
-            codebase: absolute path of the codebase. Optional when only one codebase
-                is indexed.
+            codebase: absolute path, or the repo folder name ("bhive"). Optional when
+                only one codebase is indexed.
             subtree: restrict to a subtree, e.g. "packages/core/".
             include: keep only matching files. An entry starting with "." is a file
                 extension (".go"); anything else matches anywhere in the path ("pkg/").
             limit: how many results to return (1-50).
         """
         from .embed.ollama import EmbeddingError
-        from .search.hybrid import resolve_codebase
+        from .search.hybrid import resolve_search_target
         from .search.hybrid import search as hybrid_search
         from .store.couchbase import StoreError
 
         runtime: Runtime = context.request_context.lifespan_context["runtime"]
         try:
             store, embedder = await runtime.clients()
-            root = await resolve_codebase(store, codebase)
+            root, prefix = await resolve_search_target(store, codebase, subtree or "")
             result = await hybrid_search(
                 query, root=root, settings=runtime.settings, store=store,
-                embedder=embedder, limit=limit, subtree=subtree or "",
+                embedder=embedder, limit=limit, subtree=prefix,
                 include=tuple(include or ()))
         except (StoreError, EmbeddingError) as exc:
             # These carry their own remedy text (missing index, incompatible fingerprint,
@@ -410,7 +422,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                 f"cbcodesearch: search failed ({detail}). The Couchbase or Ollama stack may be "
                 f"unreachable or misconfigured. Run `cbcodesearch doctor` to see which."
             ) from exc
-        return format_search_result(result, filtered=bool(subtree or include))
+        return format_search_result(result, filtered=bool(prefix or include))
 
     @server.tool(name="index", description=INDEX_DESCRIPTION)
     async def index(context: Context, codebase: str | None = None,
@@ -418,7 +430,8 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         """Build a codebase's index, or sync one that exists.
 
         Args:
-            codebase: absolute path of the codebase. Omit to sync every workspace root.
+            codebase: absolute path, or the folder name of an indexed codebase when
+                unique. Omit to sync every workspace root.
             rehash: re-hash every file instead of trusting size and mtime.
         """
         from .embed.ollama import EmbeddingError
@@ -427,7 +440,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         runtime: Runtime = context.request_context.lifespan_context["runtime"]
         await update_roots(runtime, context.session)
         try:
-            targets = _index_targets(runtime, codebase)
+            targets = await _index_targets(runtime, codebase)
             runs = [await _index_one(runtime, target, rehash=rehash) for target in targets]
         except ToolError:
             raise
@@ -446,8 +459,8 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         """Report what is indexed and how far along it is.
 
         Args:
-            codebase: one codebase, by absolute path. Omit to list every indexed
-                codebase.
+            codebase: one codebase, by absolute path or unique folder name. Omit to
+                list every indexed codebase.
         """
         from .status import all_statuses, status_for
         from .store.couchbase import StoreError
@@ -484,14 +497,17 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         """Delete a codebase's index entirely.
 
         Args:
-            codebase: the codebase whose index should be dropped, by absolute path.
+            codebase: the codebase whose index should be dropped, by absolute path or
+                unique folder name.
         """
+        from .search.hybrid import resolve_indexed_path
         from .store.couchbase import StoreError
 
         runtime: Runtime = context.request_context.lifespan_context["runtime"]
         try:
             store, _ = await runtime.clients()
-            collection = k.collection_name(k.resolve_root(codebase))
+            path = await resolve_indexed_path(store, codebase)
+            collection = k.collection_name(k.resolve_root(path))
             dropped = await store.drop_collection(collection)
         except StoreError as exc:
             raise ToolError(f"cbcodesearch: {exc}") from exc
