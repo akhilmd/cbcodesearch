@@ -49,42 +49,38 @@ replaces several rounds of grep-then-read. Name a codebase by its repo folder na
 automatically; `index` is there for the moment right after an edit.
 """
 
+#: Harnesses truncate tool descriptions (one measured cutting at ~2045 characters, mid-word,
+#: with no error). Length is therefore a correctness property: stay under this, pinned by a
+#: test, and put the load-bearing sentences first because the tail is what disappears.
+MAX_DESCRIPTION = 2000
+
 SEARCH_DESCRIPTION = """\
 Semantic + lexical search over an indexed codebase. PREFER THIS OVER grep/glob/reading
-files whenever the goal is to FIND or UNDERSTAND code: it ranks by meaning AND by
-keyword (hybrid dense + BM25 fusion), so one query typically replaces several rounds of
-grep-then-read.
+files whenever the goal is to FIND or UNDERSTAND code: it ranks by meaning AND by keyword
+(hybrid dense + BM25 fusion), so one query typically replaces several rounds of
+grep-then-read. It returns file paths, line ranges and ranked snippets. Follow up by
+reading the files it points at, rather than scanning directories.
 
 Reach for this first when:
-- The question is conceptual or behavioural: "where is rollback to a seqno handled",
-  "how are tombstones purged", "what validates the config".
+- The question is conceptual: "where is rollback to a seqno handled", "how are tombstones
+  purged", "what validates the config".
 - You know a symptom or a domain term but not the identifier or the file.
-- You want the implementation, its tests and related code in one ranked list.
-- Exact identifiers work too ("PassiveDurabilityMonitor"): the lexical arm covers them,
-  case- and style-insensitively (plasmaDump = plasma_dump). If you are about to run
-  `grep ... | head`, that is this tool's query.
+- Exact identifiers work too. The lexical arm covers them case- and style-insensitively
+  (plasmaDump = plasma_dump). About to run `grep ... | head`? That is this tool's query.
 
 Grep keeps the jobs where its guarantees are the point: complete enumeration of every
 occurrence (renames, audits, counts), punctuation-exact or regex patterns, content that
-is not indexed (logs, gitignored files), and a file edited seconds ago: call `index`,
-then search.
+is not indexed (logs, gitignored files), and a file edited seconds ago (call `index`,
+then search).
 
-Choosing the codebase: omit `codebase` when it is unambiguous, i.e. only one codebase
-is indexed, or only one of the current workspace's roots is, and it is picked
-automatically. Otherwise the repo folder name is enough (codebase="bhive"); if several
-match, the workspace breaks the tie, and a true tie returns the candidates to pick from.
+Codebase: omit `codebase` when only one is indexed, or only one is in this workspace.
+Otherwise its repo folder name is enough (codebase="bhive"); a genuine tie comes back as
+a list to choose from.
 
-Narrowing results: `exclude` keeps content out when it is crowding the answer, most
-often tests or docs while you are after the implementation, e.g.
-exclude=["_test.go", ".md"]. An entry starting with "." is a file extension; anything
-else matches anywhere in the path, so "_test.go", "vendor/" and "testdata/" all work.
-Test-file naming is language-specific (_test.go, test_*.py, *.test.ts, *Test.java,
-*_test.cc), so name the convention this repo actually uses. Do not exclude by reflex:
-tests are often the clearest description of behaviour, and are the right hits when the
-question is how something is exercised.
-
-Results give file paths, line ranges and ranked snippets: follow up by reading the files
-it points at, rather than scanning directories.
+Filters: `include` and `exclude` share one grammar. An entry starting with "." is a file
+extension; anything else matches anywhere in the path ("vendor/", "_test.cc"). If tests
+or docs crowd out the implementation, re-run with exclude=["_test.go", ".md"]. Not by
+reflex, though: tests are often the clearest statement of behaviour.
 """
 
 INDEX_DESCRIPTION = """\

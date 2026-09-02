@@ -21,6 +21,7 @@ from mcp import ClientSession, StdioServerParameters, stdio_client
 from cbcodesearch.server import (
     DELETE_DESCRIPTION,
     INDEX_DESCRIPTION,
+    MAX_DESCRIPTION,
     SEARCH_DESCRIPTION,
     STATUS_DESCRIPTION,
     build_server,
@@ -154,6 +155,16 @@ def test_descriptions_steer_the_agent():
     """Descriptions are product surface (§7.1): wording measurably changes which tool an
     agent reaches for. Pin the load-bearing parts."""
     assert "PREFER THIS OVER grep" in SEARCH_DESCRIPTION
+    # A harness was measured truncating a description at ~2045 characters, mid-word,
+    # with no error and nothing telling the agent it was cut. At 2178 chars this tool
+    # silently lost its entire closing instruction, so length is correctness here.
+    for name, text in (("search", SEARCH_DESCRIPTION), ("index", INDEX_DESCRIPTION),
+                       ("status", STATUS_DESCRIPTION), ("delete", DELETE_DESCRIPTION)):
+        assert len(text) <= MAX_DESCRIPTION, (
+            f"{name} is {len(text)} chars; a harness truncates around "
+            f"{MAX_DESCRIPTION} and the tail is what disappears")
+    # The tail is the first casualty, so what the agent must not lose lives up front.
+    assert "reading the files it points at" in SEARCH_DESCRIPTION[:1200]
     assert "Grep keeps the jobs" in SEARCH_DESCRIPTION  # honest about limits, by guarantee
     assert "complete enumeration" in SEARCH_DESCRIPTION
     assert "`index`" in SEARCH_DESCRIPTION  # names the remedy for a stale index
