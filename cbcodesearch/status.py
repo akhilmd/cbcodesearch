@@ -61,6 +61,12 @@ class CodebaseStatus:
     def building(self) -> bool:
         return bool(self.states) and not self.searchable
 
+    @property
+    def documents(self) -> int:
+        """What the *indexes* count through: every document in the collection, not only
+        the chunks (manifests and the three system documents are indexed too)."""
+        return self.chunks + self.files + 3 if self.chunks else 0
+
     def index_line(self) -> str:
         """Per-leg state, with the percentage wherever the index service offers one."""
         parts = []
@@ -72,7 +78,8 @@ class CodebaseStatus:
                 parts.append(f"{name}: online")
             else:
                 found = self.progress.get(name)
-                parts.append(f"{name}: {found.describe() if found else state}")
+                parts.append(f"{name}: "
+                             f"{found.describe(self.documents) if found else state}")
         return ", ".join(parts)
 
     def describe(self) -> str:

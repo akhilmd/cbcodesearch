@@ -193,6 +193,7 @@ class CouchbaseStore:
         self._handles: dict[str, Any] = {}
         #: Resolved once from `system:nodes` (see `management_url`).
         self._management_url: str | None = None
+        self._index_service_url: str | None = None
         #: collection -> partition id -> newest mutation token this process wrote there,
         #: so a prefix scan can be made consistent with our own writes.
         self._mutations: dict[str, dict[int, Any]] = {}
@@ -262,10 +263,37 @@ class CouchbaseStore:
         if self.settings.management_url:
             return self.settings.management_url
         if self._management_url is None:
+            await self._resolve_endpoints()
+        return self._management_url or ""
+
+    async def index_service_url(self) -> str:
+        """The index service's own HTTP endpoint (`indexHttp`).
+
+        Separate from the management endpoint because only this one publishes build
+        *progress*: ns_server reports an index as building or ready, while the index
+        service reports how far through the build it actually is.
+        """
+        if self._index_service_url is None:
+            await self._resolve_endpoints()
+        return self._index_service_url or ""
+
+    async def _resolve_endpoints(self) -> None:
+        """One `system:nodes` read for both addresses, so there is no second address for
+        a user to configure and no second round trip to pay for."""
+        self._management_url = self._management_url or ""
+        self._index_service_url = self._index_service_url or ""
+        try:
             rows = await self.query("SELECT RAW nodes FROM system:nodes")
-            name = next((str(row.get("name", "")) for row in rows if row.get("name")), "")
-            self._management_url = f"http://{name}" if name else ""
-        return self._management_url
+        except Exception as exc:  # noqa: BLE001 - these drive a status nicety, not work
+            log.debug("could not resolve cluster endpoints: %s", exc)
+            return
+        for row in rows:
+            name = str(row.get("name", ""))
+            ports = row.get("ports") or {}
+            if name and not self._management_url:
+                self._management_url = f"http://{name}"
+            if name and ports.get("indexHttp") and not self._index_service_url:
+                self._index_service_url = f"http://{name.split(':')[0]}:{ports['indexHttp']}"
 
     # -- collection lifecycle ----------------------------------------------------------
 

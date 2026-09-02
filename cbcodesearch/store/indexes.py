@@ -193,18 +193,39 @@ class BuildProgress:
     name: str
     status: str = ""
     percent: int = 0
+    docs_indexed: int = 0
 
     @property
     def ready(self) -> bool:
         return self.status.lower() == "ready"
 
-    def describe(self) -> str:
-        """`online` once it is ready; otherwise the percentage, which is the whole point
-        of asking the index service instead of `system:indexes`."""
+    def describe(self, total: int = 0) -> str:
+        """`online` once it is ready; otherwise the phase and how far through it is.
+
+        The percentage is computed from documents indexed rather than taken from
+        `initial_build_progress`: measured against a 4,201-chunk rebuild, that field is a
+        **step function** (0 throughout, then 100) while the document count climbs
+        smoothly (132 → 2,456 → 4,420 over the same seconds). A number that only reads 0
+        or 100 is worse than none, since it looks stuck.
+
+        `total` is the collection's document population, slightly larger than the chunk
+        count (manifests and system documents are indexed too), so the ratio is clamped:
+        reporting 103% would undo the point of reporting at all.
+        """
         if self.ready:
             return "online"
         label = self.status.lower() or "building"
-        return f"{label} {self.percent}%"
+        if total and self.docs_indexed:
+            percent = round(100 * self.docs_indexed / total)
+            counts = f"({self.docs_indexed}/{total} docs)"
+            # Every document is in and the index is still not ready: that is the graph
+            # pass, which has no document counter of its own. "99%" there would be a
+            # number invented to look like progress; the phase is the honest answer.
+            return f"{label} {counts}" if percent >= 100 else \
+                f"{label} {percent}% {counts}"
+        if self.percent:
+            return f"{label} {self.percent}%"
+        return f"{label}, {self.docs_indexed} docs" if self.docs_indexed else label
 
 
 @dataclass(frozen=True)
@@ -283,40 +304,75 @@ class IndexManager:
     async def build_progress(self) -> dict[str, BuildProgress]:
         """`{index name: BuildProgress}`: how far each build has actually got.
 
-        `system:indexes` answers *whether* an index is online, never how close it is, and
-        a BHIVE build over a real corpus looks identical from there for minutes. The index
-        service publishes the percentage, so this reads it: one GET, and failing to reach
-        it degrades to "no percentage" rather than breaking status.
+        Two sources, because neither alone answers the question:
+
+        * ns_server's `/indexStatus` gives the **phase**, which matters for a vector
+          index: `Graph Building` is the Vamana pass, where the time goes on a large
+          corpus, and is distinct from `Building`. Its own `progress` field is not a
+          gradient: against a 4,201-chunk build it reported 0 throughout and 100 once
+          ready.
+        * the index service's `/api/v1/stats` gives `initial_build_progress` per index,
+          the number that actually climbs, alongside `num_docs_indexed`.
+
+        Neither is required. Failing to reach either degrades to a coarser answer rather
+        than breaking a status call, which someone reaches for *because* something already
+        looks wrong.
         """
-        import httpx
-
-        base = await self.store.management_url()
-        if not base:
-            return {}
-        settings = self.store.settings
-        try:
-            async with httpx.AsyncClient(timeout=INDEX_STATUS_TIMEOUT) as client:
-                response = await client.get(
-                    f"{base.rstrip('/')}/indexStatus",
-                    auth=(settings.username, settings.password))
-                response.raise_for_status()
-                payload = response.json()
-        except Exception as exc:  # noqa: BLE001 - progress is a nicety, never a blocker
-            log.debug("could not read index build progress: %s", exc)
-            return {}
-
+        phases = await self._status_phases()
+        stats = await self._index_service_stats()
         progress: dict[str, BuildProgress] = {}
-        for entry in payload.get("indexes") or ():
+        for name in set(phases) | set(stats):
+            percent, docs = stats.get(name, (0, 0))
+            progress[name] = BuildProgress(name=name, status=phases.get(name, ""),
+                                           percent=percent, docs_indexed=docs)
+        return progress
+
+    async def _status_phases(self) -> dict[str, str]:
+        """`{index name: phase}` from ns_server."""
+        settings = self.store.settings
+        payload = await self._get_json(await self.store.management_url(), "/indexStatus")
+        phases: dict[str, str] = {}
+        for entry in (payload or {}).get("indexes") or ():
             if (entry.get("bucket"), entry.get("scope"), entry.get("collection")) != (
                     settings.bucket, settings.scope, self.collection):
                 continue
             name = entry.get("indexName") or entry.get("index") or ""
             if name:
-                progress[name] = BuildProgress(
-                    name=name,
-                    status=str(entry.get("status", "")),
-                    percent=int(entry.get("progress", 0) or 0))
-        return progress
+                phases[name] = str(entry.get("status", ""))
+        return phases
+
+    async def _index_service_stats(self) -> dict[str, tuple[int, int]]:
+        """`{index name: (percent, docs indexed)}` from the index service.
+
+        Its keys are `bucket:scope:collection:index`, so the filter is a prefix match.
+        """
+        settings = self.store.settings
+        payload = await self._get_json(await self.store.index_service_url(),
+                                       "/api/v1/stats")
+        prefix = f"{settings.bucket}:{settings.scope}:{self.collection}:"
+        found: dict[str, tuple[int, int]] = {}
+        for key, value in (payload or {}).items():
+            if not key.startswith(prefix) or not isinstance(value, dict):
+                continue
+            found[key[len(prefix):]] = (int(value.get("initial_build_progress", 0) or 0),
+                                        int(value.get("num_docs_indexed", 0) or 0))
+        return found
+
+    async def _get_json(self, base: str, path: str) -> dict | None:
+        if not base:
+            return None
+        import httpx
+
+        settings = self.store.settings
+        try:
+            async with httpx.AsyncClient(timeout=INDEX_STATUS_TIMEOUT) as client:
+                response = await client.get(f"{base.rstrip('/')}{path}",
+                                            auth=(settings.username, settings.password))
+                response.raise_for_status()
+                return response.json()
+        except Exception as exc:  # noqa: BLE001 - progress is a nicety, never a blocker
+            log.debug("could not read %s: %s", path, exc)
+            return None
 
     async def servability(self, *, dimension: int, verify: bool = True) -> Servability:
         """Which arms are online *and* actually served by their index.

@@ -81,6 +81,38 @@ def test_a_ready_index_reads_as_online_whatever_the_percentage_says():
     assert BuildProgress("ix_dense", "Ready", 100).describe() == "online"
 
 
+def test_the_percentage_is_computed_from_documents_not_from_the_step_function():
+    """Measured against a 4,201-chunk rebuild: `initial_build_progress` reports 0 for the
+    whole build and 100 at the end, while documents indexed climb smoothly. A number that
+    only ever reads 0 or 100 looks stuck, which is worse than no number."""
+    mid = BuildProgress("ix_dense", "Building", percent=0, docs_indexed=2456)
+    assert mid.describe(total=4420) == "building 56% (2456/4420 docs)"
+
+
+def test_a_fully_loaded_index_that_is_still_building_shows_no_percentage():
+    """Measured: every document is in while the graph pass still runs. A percentage
+    there would be invented (100% reads as done, 99% contradicts the counts), so the
+    phase and the counts are the honest answer."""
+    graph = BuildProgress("ix_sparse", "Graph Building", docs_indexed=4420)
+    described = graph.describe(total=4420)
+    assert described == "graph building (4420/4420 docs)"
+    assert "%" not in described
+
+
+def test_the_document_ratio_never_reports_over_a_hundred():
+    """The indexes count manifests and system documents too, so the ratio can overshoot
+    an estimate; reporting 111% would undo the point of reporting."""
+    over = BuildProgress("ix_dense", "Building", docs_indexed=4420)
+    assert "%" not in over.describe(total=4000)
+
+
+def test_the_graph_pass_is_named_because_it_is_where_the_time_goes():
+    """`Graph Building` is the Vamana pass and is distinct from `Building`; collapsing
+    them would hide the phase a large vector build actually spends its minutes in."""
+    graph = BuildProgress("ix_sparse", "Graph Building", docs_indexed=100)
+    assert graph.describe(total=4420).startswith("graph building")
+
+
 # -- a run in flight, anywhere in the cluster ----------------------------------------------
 
 
