@@ -345,6 +345,7 @@ class Scheduler:
         self._task: asyncio.Task | None = None
         self._wake = asyncio.Event()
         self._unindexed: set[str] = set()
+        self._fallback_reported = False
 
     @property
     def enabled(self) -> bool:
@@ -397,12 +398,39 @@ class Scheduler:
             self._wake.clear()
             await self.tick()
 
+    async def _indexed_roots(self) -> tuple[Path, ...]:
+        """The last-resort sync list: everything this machine has already indexed.
+
+        P15 takes the list from the client's workspace roots, but **that capability is
+        deprecated** (SEP-2577, 2026-07-28) and a client is free not to offer it. Without
+        a fallback the timer runs, finds an empty list, and keeps every index silently
+        stale while reporting nothing wrong.
+
+        Somebody indexed these on purpose, so keeping them current is what they asked
+        for. Several servers doing it at once is safe and cheap: the lease means one works
+        and the rest skip in milliseconds (§6.2).
+        """
+        try:
+            store, _ = await self.coordinator._clients()
+            from ..search.hybrid import indexed_codebases
+
+            roots = tuple(Path(meta.codebase_path)
+                          for meta in await indexed_codebases(store))
+        except Exception as exc:  # noqa: BLE001 - a tick must never raise
+            log.debug("could not list indexed codebases for the sync list: %s", exc)
+            return ()
+        if roots and not self._fallback_reported:
+            self._fallback_reported = True
+            log.info("no workspace roots from the client and CBCODESEARCH_ROOTS is unset; "
+                     "syncing the %d codebase(s) indexed on this machine", len(roots))
+        return roots
+
     async def tick(self) -> list[Run]:
         """One pass over the root list. Never raises: a scheduler that dies on a
         transient error stops syncing for the life of the process, and nobody finds out
         until a search is stale."""
         self.ticks += 1
-        roots = self.roots.current()
+        roots = self.roots.current() or await self._indexed_roots()
         if not roots:
             return []
 

@@ -181,6 +181,11 @@ def _fake_lease(monkeypatch):
     FakeLeaseManager.published = None
 
 
+async def _clients():
+    """The shared `(store, embedder)` a Coordinator awaits per run."""
+    return object(), object()
+
+
 def coordinator(sync, index=None, **kwargs) -> Coordinator:
     async def clients():
         return object(), object()
@@ -447,21 +452,64 @@ async def test_a_tick_syncs_every_root(tmp_path):
     assert sched.failures == 0
 
 
-async def test_a_tick_with_no_roots_touches_nothing(tmp_path):
-    """The default install: no workspace roots and no CBCODESEARCH_ROOTS. The tick must not
-    connect to anything, or a server launched against a broken stack fails on a timer."""
-    called = False
-
-    async def clients():
-        nonlocal called
-        called = True
-        return object(), object()
-
-    coord = Coordinator(settings(), clients=clients, sync=syncer())
+async def test_a_tick_with_no_roots_syncs_nothing(tmp_path):
+    """No workspace roots, no CBCODESEARCH_ROOTS, and nothing indexed either: there is
+    genuinely nothing to do, and the tick must do it without raising."""
+    calls: list = []
+    coord = Coordinator(settings(), clients=_clients, sync=syncer(calls=calls))
     sched = Scheduler(coord, RootList(settings()), settings())
 
     assert await sched.tick() == []
-    assert not called
+    assert calls == []
+
+
+async def test_the_sync_list_falls_back_to_what_is_indexed(tmp_path, monkeypatch):
+    """The roots capability is deprecated (SEP-2577), so a client is free not to offer
+    it. Without this fallback the timer would run against an empty list forever, every
+    index silently going stale while nothing reports a problem."""
+    from cbcodesearch.store.schema import Meta
+
+    async def indexed(_store):
+        return [Meta(codebase_path=str(tmp_path), embedding={}, chunking={}, sparse={},
+                     fingerprint="cfg:test")]
+
+    monkeypatch.setattr("cbcodesearch.search.hybrid.indexed_codebases", indexed)
+    calls: list = []
+    coord = Coordinator(settings(), clients=_clients, sync=syncer(calls=calls))
+    sched = Scheduler(coord, RootList(settings()), settings())
+
+    runs = await sched.tick()
+
+    assert len(runs) == 1
+    assert calls == [(str(tmp_path.resolve()), False)]
+
+
+async def test_the_client_roots_still_win_over_the_fallback(tmp_path, monkeypatch):
+    """The fallback is a last resort: a workspace that dropped a folder must still stop
+    syncing it, which is the whole point of P15's replace-not-merge rule."""
+    from cbcodesearch.store.schema import Meta
+
+    other = tmp_path / "indexed-but-not-open"
+    other.mkdir()
+    open_folder = tmp_path / "open-in-the-workspace"
+    open_folder.mkdir()
+
+    async def indexed(_store):
+        return [Meta(codebase_path=str(other), embedding={}, chunking={}, sparse={},
+                     fingerprint="cfg:test")]
+
+    monkeypatch.setattr("cbcodesearch.search.hybrid.indexed_codebases", indexed)
+    roots = RootList(settings())
+    roots.from_client([open_folder.as_uri()])
+    calls: list = []
+    sched = Scheduler(Coordinator(settings(), clients=_clients, sync=syncer(calls=calls)),
+                      roots, settings())
+
+    await sched.tick()
+
+    # The distinction has to be made by *path*: the fallback returning a different
+    # codebase is the only thing that can tell precedence from coincidence.
+    assert calls == [(str(open_folder.resolve()), False)]
 
 
 async def test_a_tick_with_nothing_to_do_does_not_count_as_a_success():

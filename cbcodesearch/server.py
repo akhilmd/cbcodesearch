@@ -23,6 +23,7 @@ which runs inside the claim.
 from __future__ import annotations
 
 import logging
+import warnings
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -273,7 +274,14 @@ async def list_client_roots(session) -> list[str] | None:
     global _roots_reported
 
     try:
-        result = await session.list_roots()
+        # `roots/list` is deprecated (SEP-2577, 2026-07-28) with nothing offered in its
+        # place, and still works wherever a client implements it, so it stays and the
+        # warning is silenced rather than printed on every tool call. When a client does
+        # drop it, `Scheduler` falls back to the codebases already indexed here, so the
+        # sync list never silently empties.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = await session.list_roots()
     except Exception as exc:  # noqa: BLE001 - no roots capability is a normal answer
         if not _roots_reported:
             log.info("client advertises no workspace roots (%s); "
