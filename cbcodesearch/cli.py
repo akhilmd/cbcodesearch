@@ -157,7 +157,8 @@ def _index_failed(interactive: bool, message: str) -> int:
 
 def search_main(query: str, codebase: str, settings, *, limit: int = 10,
                 compact: bool = False, subtree: str = "",
-                include: tuple[str, ...] = ()) -> int:
+                include: tuple[str, ...] = (),
+                exclude: tuple[str, ...] = ()) -> int:
     """`cbcodesearch search <query>`. Results on stdout, one block per hit.
 
     The only way to see a search without an MCP harness, so it prints what the tool
@@ -179,7 +180,7 @@ def search_main(query: str, codebase: str, settings, *, limit: int = 10,
             root = await resolve_codebase(store, codebase, roots=_scope(settings))
             return await search(query, root=root, settings=settings, store=store,
                                 embedder=embedder, limit=limit, compact=compact,
-                                subtree=subtree, include=include)
+                                subtree=subtree, include=include, exclude=exclude)
         finally:
             await embedder.close()
             await store.close()
@@ -249,6 +250,9 @@ def build_parser() -> argparse.ArgumentParser:
                           help="restrict to a subtree, e.g. packages/core/")
     p_search.add_argument("--include", action="append", default=[], metavar="EXT",
                           help="restrict to a file extension (repeatable), e.g. .go")
+    p_search.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
+                          help="keep files out (repeatable): '.md' is an extension, "
+                               "anything else matches anywhere in the path, e.g. _test.go")
     p_search.add_argument("--limit", type=int, default=10)
     p_search.add_argument("--compact", action="store_true",
                           help="locations plus one line of context, for a tight budget")
@@ -384,7 +388,8 @@ def main(argv: list[str] | None = None) -> int:
             return search_main(args.query, args.codebase or ".", settings,
                                limit=args.limit, compact=args.compact,
                                subtree=args.subtree,
-                               include=tuple(args.include))
+                               include=tuple(args.include),
+                               exclude=tuple(args.exclude))
 
         if command == "status":
             return status_main(args.codebase, settings)

@@ -189,6 +189,11 @@ Use grep when its guarantees are the point: complete enumeration of every occurr
 strings), content that is not indexed (logs, gitignored files), or a file edited seconds
 ago (or call `index`, then search).
 
+If tests or docs crowd out the implementation, re-run the same query with
+`exclude=["_test.go", ".md"]` rather than scrolling past them. Reach for it when the
+results disappoint, not by default: tests are often the clearest statement of intended
+behaviour, and the right hits when you are asking how something is exercised.
+
 At the start of a session, `status` lists what is indexed and searchable.
 ```
 

@@ -74,6 +74,15 @@ is indexed, or only one of the current workspace's roots is, and it is picked
 automatically. Otherwise the repo folder name is enough (codebase="bhive"); if several
 match, the workspace breaks the tie, and a true tie returns the candidates to pick from.
 
+Narrowing results: `exclude` keeps content out when it is crowding the answer, most
+often tests or docs while you are after the implementation, e.g.
+exclude=["_test.go", ".md"]. An entry starting with "." is a file extension; anything
+else matches anywhere in the path, so "_test.go", "vendor/" and "testdata/" all work.
+Test-file naming is language-specific (_test.go, test_*.py, *.test.ts, *Test.java,
+*_test.cc), so name the convention this repo actually uses. Do not exclude by reflex:
+tests are often the clearest description of behaviour, and are the right hits when the
+question is how something is exercised.
+
 Results give file paths, line ranges and ranked snippets: follow up by reading the files
 it points at, rather than scanning directories.
 """
@@ -445,6 +454,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
         codebase: str | None = None,
         subtree: str | None = None,
         include: list[str] | None = None,
+        exclude: list[str] | None = None,
         limit: int = 10,
     ) -> str:
         """Search an indexed codebase.
@@ -456,6 +466,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             subtree: restrict to a subtree, e.g. "packages/core/".
             include: keep only matching files. An entry starting with "." is a file
                 extension (".go"); anything else matches anywhere in the path ("pkg/").
+            exclude: keep matching files out, same grammar as include ("_test.go", ".md").
             limit: how many results to return (1-50).
         """
         from .embed.ollama import EmbeddingError
@@ -473,7 +484,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             result = await hybrid_search(
                 query, root=root, settings=runtime.settings, store=store,
                 embedder=embedder, limit=limit, subtree=prefix,
-                include=tuple(include or ()))
+                include=tuple(include or ()), exclude=tuple(exclude or ()))
         except (StoreError, EmbeddingError) as exc:
             # These carry their own remedy text (missing index, incompatible fingerprint,
             # model unavailable).
@@ -484,7 +495,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                 f"cbcodesearch: search failed ({detail}). The Couchbase or Ollama stack may be "
                 f"unreachable or misconfigured. Run `cbcodesearch doctor` to see which."
             ) from exc
-        return format_search_result(result, filtered=bool(prefix or include))
+        return format_search_result(result, filtered=bool(prefix or include or exclude))
 
     @server.tool(name="index", description=INDEX_DESCRIPTION, structured_output=False)
     async def index(context: Context, codebase: str | None = None,

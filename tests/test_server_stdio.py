@@ -69,7 +69,7 @@ async def test_tool_schemas_match_the_spec_signatures(tmp_path):
 
         search = by_name["search"].input_schema
         assert set(search["properties"]) == {"query", "codebase", "subtree", "include",
-                                             "limit"}
+                                             "exclude", "limit"}
         assert search["required"] == ["query"]  # everything else optional (§7.1)
 
         assert set(by_name["index"].input_schema["properties"]) == {"codebase", "rehash"}

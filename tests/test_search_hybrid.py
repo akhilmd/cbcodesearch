@@ -20,6 +20,7 @@ import pytest
 from cbcodesearch.config import Settings
 from cbcodesearch.embed.ollama import ModelInfo, Prefixes
 from cbcodesearch.search.hybrid import (
+    MAX_FETCH,
     MAX_LIMIT,
     OVERFETCH,
     RRF_PENALTY,
@@ -28,8 +29,10 @@ from cbcodesearch.search.hybrid import (
     collapse_overlaps,
     filter_clause,
     fusion_statement,
+    like_escape,
     like_prefix,
     local_rrf,
+    parse_filter,
     resolve_codebase,
     resolve_indexed_path,
     resolve_search_target,
@@ -382,13 +385,21 @@ def test_a_quote_in_a_filter_value_stays_inside_the_literal():
     assert clause.count("'") % 2 == 0  # every quote opened is closed
 
 
-def test_extensions_are_normalized_deduplicated_and_sorted():
-    clause = filter_clause("s", include=("go", ".go", ".md", ""))
+def test_include_extensions_are_deduplicated_and_sorted():
+    clause = filter_clause("s", include=parse_filter([".md", ".go", ".GO", ""]))
     assert clause == "s.fileExtension IN ['.go', '.md']"
 
 
+def test_a_dotless_include_entry_is_a_path_pattern_not_an_extension():
+    """One grammar for both sides: only a leading dot means an extension, so `go` is a
+    path substring and never reaches SQL."""
+    parsed = parse_filter(["go"])
+    assert parsed.paths == ("go",) and parsed.extensions == ()
+    assert filter_clause("s", include=parsed) == ""
+
+
 def test_prefix_and_extensions_combine_with_and():
-    clause = filter_clause("d", subtree="src/", include=(".ts",))
+    clause = filter_clause("d", subtree="src/", include=parse_filter([".ts"]))
     assert clause == ("d.relativePath LIKE 'src/%' ESCAPE '!' "
                       "AND d.fileExtension IN ['.ts']")
 
@@ -409,7 +420,7 @@ def test_the_fused_statement_filters_inside_both_arms():
     post-filter position in a fusion statement that would not starve the result."""
     statement = fusion_statement(KS, limit=15, arm_k=100, weight_dense=1.0,
                                  weight_sparse=1.0, subtree="docs/",
-                                 include=(".md",))
+                                 include=parse_filter([".md"]))
     assert statement.count("LIKE 'docs/%' ESCAPE '!'") == 2
     assert statement.count("IN ['.md']") == 2
     assert "WHERE d.relativePath" in statement and "WHERE s.relativePath" in statement
@@ -438,6 +449,151 @@ async def test_client_fusion_filters_both_arms_too(tmp_path):
     statements = [statement for statement, _ in store.statements]
     assert len(statements) == 2
     assert all("fileExtension IN ['.go']" in statement for statement in statements)
+
+
+# -- include and exclude filters (step 7.0e) ------------------------------------------------------------------
+
+
+def test_an_entry_starting_with_a_dot_is_an_extension():
+    parsed = parse_filter([".md"])
+    assert parsed.extensions == (".md",) and parsed.paths == ()
+
+
+def test_anything_else_is_a_path_pattern():
+    parsed = parse_filter(["_test.go", "vendor/"])
+    assert parsed.paths == ("_test.go", "vendor/") and parsed.extensions == ()
+
+
+def test_the_glob_spelling_an_agent_reaches_for_first_works():
+    """`*_test.go` is what an agent writes; it must mean the same as `_test.go`."""
+    assert parse_filter(["*_test.go"]).paths == parse_filter(["_test.go"]).paths
+
+
+def test_a_dotted_entry_containing_a_slash_is_a_path_not_an_extension():
+    """`.github/` is a directory, not a file extension."""
+    parsed = parse_filter([".github/"])
+    assert parsed.paths == (".github/",) and parsed.extensions == ()
+
+
+def test_blank_and_duplicate_entries_are_dropped():
+    parsed = parse_filter(["", "  ", "*", ".md", ".MD", "_test.go", "_test.go"])
+    assert parsed.extensions == (".md",) and parsed.paths == ("_test.go",)
+
+
+def test_filter_matching_folds_the_path_as_well_as_the_pattern():
+    """Both sides, or the C++/Java habit of `FooTEST.cc` slips through a `_test` pattern
+    written in lower case, and on a case-insensitive filesystem that is the same file."""
+    assert parse_filter(["_TEST.go"]).matches("pkg/thing_test.go")   # pattern folded
+    assert parse_filter(["_test.cc"]).matches("pkg/Thing_TEST.cc")   # path folded
+
+
+def test_excluded_extensions_go_to_sql_and_stay_covered():
+    """The measured fast path: `fileExtension NOT IN [...]` keeps the covering plan."""
+    clause = filter_clause("d", exclude=parse_filter([".md"]))
+    assert clause == "d.fileExtension NOT IN ['.md']"
+
+
+def test_path_patterns_never_reach_sql():
+    """19× fused (s70b). They are applied client-side instead, so the WHERE stays empty."""
+    assert filter_clause("d", exclude=parse_filter(["_test.go"])) == ""
+
+
+def test_exclude_combines_with_the_include_side_filters():
+    clause = filter_clause("d", subtree="pkg/", include=parse_filter([".go"]),
+                           exclude=parse_filter([".md"]))
+    assert "relativePath LIKE 'pkg/%'" in clause
+    assert "fileExtension IN ['.go']" in clause
+    assert "fileExtension NOT IN ['.md']" in clause
+
+
+def test_the_underscore_wildcard_cannot_hide_latest_go():
+    """`_` is a single-character LIKE wildcard: an unescaped `%_test.go` matches
+    `latest.go` ("la" + any char + "test.go"). The escape is correctness, not hygiene."""
+    assert like_escape("_test.go") == "!_test.go"
+    # And the client-side path matcher is a literal substring, never a pattern.
+    assert not parse_filter(["_test.go"]).matches("pkg/latest.go")
+    assert parse_filter(["_test.go"]).matches("pkg/page_test.go")
+
+
+def test_percent_in_a_pattern_is_escaped_too():
+    assert like_escape("100%") == "100!%"
+    assert like_escape("a!b") == "a!!b"
+
+
+async def test_a_path_exclusion_removes_the_hit_client_side(tmp_path):
+    store = FakeStore(
+        rows=[{"id": "c::a", "score": 0.03}, {"id": "c::b", "score": 0.02}],
+        documents={"c::a": chunk_document(1, "storage/lss_test.go"),
+                   "c::b": chunk_document(2, "storage/lss.go")})
+    result, _ = await run(tmp_path, store=store, exclude=["_test.go"])
+    assert [hit.relative_path for hit in result.hits] == ["storage/lss.go"]
+
+
+async def test_a_path_exclusion_widens_the_fusion_so_survivors_remain(tmp_path):
+    """Filtering after fusion can only remove rows, so the fusion must be asked for more
+    of them: cheap on the covered plan (3 ms at limit 60), unlike pushing the exclusion
+    into SQL (19x)."""
+    _, plain = await run(tmp_path, limit=10)
+    _, widened = await run(tmp_path, limit=10, exclude=["_test.go"])
+    assert "LIMIT 15" in plain.executed or '"limit": 15' in plain.executed
+    assert "55" in widened.executed  # 10 * PATH_EXCLUDE_FETCH_FACTOR + OVERFETCH
+
+
+async def test_an_extension_exclusion_does_not_widen_anything(tmp_path):
+    """It is exact in SQL, so there is nothing for a wider window to rescue."""
+    _, store = await run(tmp_path, limit=10, exclude=[".md"])
+    assert "fileExtension NOT IN ['.md']" in store.executed
+    assert "55" not in store.executed
+
+
+async def test_the_fetch_inflation_is_capped(tmp_path):
+    _, store = await run(tmp_path, limit=MAX_LIMIT, exclude=["_test.go"])
+    assert str(MAX_FETCH) in store.executed
+
+
+async def test_an_exclusion_statement_gets_its_own_plan_assertion(tmp_path):
+    """P-INV-24: an exclusion plans differently, so it must not reuse an include-only
+    assertion from the plan cache."""
+    from cbcodesearch.store.indexes import reset_plan_cache
+
+    reset_plan_cache()
+    store = FakeStore()
+    await run(tmp_path, store=store)
+    await run(tmp_path, store=store, exclude=[".md"])
+    assert len(store.explained) == 2
+
+
+async def test_an_include_path_pattern_keeps_only_matching_hits(tmp_path):
+    """The include side gained path patterns with the shared grammar, and they cannot be
+    pushed down (19x, s70b), so they run client-side over the same inflated fetch."""
+    store = FakeStore(
+        rows=[{"id": "c::a", "score": 0.03}, {"id": "c::b", "score": 0.02}],
+        documents={"c::a": chunk_document(1, "storage/lss.go"),
+                   "c::b": chunk_document(2, "cmd/tool/main.go")})
+    result, _ = await run(tmp_path, store=store, include=["storage/"])
+    assert [hit.relative_path for hit in result.hits] == ["storage/lss.go"]
+
+
+async def test_an_include_path_pattern_widens_the_fusion_too(tmp_path):
+    _, plain = await run(tmp_path, limit=10)
+    _, widened = await run(tmp_path, limit=10, include=["storage/"])
+    assert "LIMIT 15" in plain.executed or '"limit": 15' in plain.executed
+    assert "LIMIT 55" in widened.executed or '"limit": 55' in widened.executed
+
+
+async def test_an_include_extension_is_pushed_into_sql(tmp_path):
+    _, store = await run(tmp_path, include=[".go"])
+    assert "fileExtension IN ['.go']" in store.executed
+
+
+async def test_excluding_everything_says_so_rather_than_returning_nothing_silently(tmp_path):
+    from cbcodesearch.server import format_search_result
+
+    store = FakeStore(documents={"c::a": chunk_document(1, "a_test.go"),
+                                 "c::b": chunk_document(2, "b_test.go")})
+    result, _ = await run(tmp_path, store=store, exclude=["_test.go"])
+    assert result.hits == []
+    assert "Filters were applied" in format_search_result(result, filtered=True)
 
 
 class RegistryStore(FakeStore):
@@ -1124,7 +1280,7 @@ async def test_live_a_prefix_containing_a_like_wildcard_matches_only_itself(live
 async def test_live_an_extension_filter_narrows_to_that_type(live_stack):
     configured, store, embedder, root = live_stack
     result = await search("purge ratio statistics", root=root, settings=configured,
-                          store=store, embedder=embedder, limit=10, include=("md",))
+                          store=store, embedder=embedder, limit=10, include=(".md",))
 
     assert len(result.hits) == 10
     assert all(hit.relative_path.endswith(".md") for hit in result.hits)

@@ -66,6 +66,14 @@ OVERFETCH = 5
 #: whole value claim is "fewer tokens than grep" (§8.7).
 MAX_LIMIT = 50
 
+#: How much wider to fuse when a *path* exclusion is applied client-side, and the ceiling
+#: on it. Measured (s70b, 15,248 chunks): the covered plan barely notices (limit 12 is
+#: 15.5 ms, limit 60 is 18.8 ms, limit 100 is 21.1 ms) whereas pushing the same exclusion
+#: into SQL costs 262 ms. Five times the caller's limit leaves room for a corpus where most
+#: of the top hits are excluded content, without unbounded fetches.
+PATH_EXCLUDE_FETCH_FACTOR = 5
+MAX_FETCH = 150
+
 #: Snippet caps. A chunk is at most `chunk_size` characters, so this only bites on the
 #: largest ones, but it bounds the response however the chunker is configured.
 SNIPPET_MAX_CHARS = 900
@@ -94,37 +102,92 @@ def sql_string(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def like_prefix(value: str) -> str:
-    """`value` as a LIKE pattern matching exactly the strings that start with it.
+def like_escape(value: str) -> str:
+    """`value` with every LIKE metacharacter neutralised, for `ESCAPE '!'`.
 
     `%` and `_` are wildcards, and `_` is *common* in code paths (`cmd/plasma_dump/`),
-    where unescaped it would quietly widen the filter to any character. Everything is
-    escaped with `!` and the caller appends `ESCAPE '!'`.
+    where unescaped it would quietly widen the filter to any character. Concretely, an
+    unescaped `%_test.go` matches **`latest.go`** ("la" + any char + "test.go"), silently
+    hiding a file nobody asked to hide.
     """
-    escaped = (value.replace(LIKE_ESCAPE, LIKE_ESCAPE * 2)
-               .replace("%", LIKE_ESCAPE + "%").replace("_", LIKE_ESCAPE + "_"))
-    return escaped + "%"
+    return (value.replace(LIKE_ESCAPE, LIKE_ESCAPE * 2)
+            .replace("%", LIKE_ESCAPE + "%").replace("_", LIKE_ESCAPE + "_"))
 
 
-def filter_clause(alias: str, *, subtree: str = "",
-                  include: Sequence[str] = ()) -> str:
+def like_prefix(value: str) -> str:
+    """`value` as a LIKE pattern matching exactly the strings that start with it."""
+    return like_escape(value) + "%"
+
+
+@dataclass(frozen=True)
+class FileFilter:
+    """An `include` or `exclude` list, split by where each half can run.
+
+    Measured on a 15,248-chunk corpus (s70, s70b): an extension predicate on
+    `fileExtension` stays covered, keeps the pushed LIMIT and costs nothing (12.7 ms fused
+    against 13.8 ms). A path pattern cannot be covered: a leading-wildcard LIKE loses the
+    cover and the pushed limit and gains a Fetch (262 ms, 19x), while asking the covered
+    plan for more rows costs about 3 ms. So extensions go into SQL and path patterns are
+    applied client-side over an inflated fetch. The survivors are then the best matches
+    within that window rather than of the whole corpus; coming up short means the window
+    was mostly filtered content, which the caller is told.
+    """
+
+    extensions: tuple[str, ...] = ()
+    paths: tuple[str, ...] = ()
+
+    def __bool__(self) -> bool:
+        return bool(self.extensions or self.paths)
+
+    def matches(self, relative_path: str) -> bool:
+        """Whether a *path* pattern matches (substring, case-folded). Extensions are not
+        re-checked: SQL already applied them, and a second definition would drift."""
+        haystack = k.nfc(relative_path).casefold()
+        return any(pattern in haystack for pattern in self.paths)
+
+
+def parse_filter(entries: Sequence[str]) -> FileFilter:
+    """An `include` or `exclude` list as the caller wrote it, classified by two rules.
+
+    An entry starting with `.` is a file extension (`.md`); anything else is a path
+    substring (`_test.go`, `vendor/`), with surrounding `*` stripped so `*_test.go` means
+    what it looks like. Two rules rather than a glob dialect: they cover every filter the
+    dogfood sessions wanted, and a half-implemented glob is worse than none.
+    """
+    extensions: list[str] = []
+    paths: list[str] = []
+    for raw in entries:
+        entry = k.nfc(raw).strip().strip("*")
+        if not entry:
+            continue
+        if entry.startswith(".") and "/" not in entry:
+            extensions.append(entry.casefold())
+        else:
+            paths.append(entry.casefold())
+    return FileFilter(tuple(dict.fromkeys(extensions)), tuple(dict.fromkeys(paths)))
+
+
+def filter_clause(alias: str, *, subtree: str = "", include: FileFilter | None = None,
+                  exclude: FileFilter | None = None) -> str:
     """The WHERE fragment of one arm, or "" when there is nothing to filter.
 
-    Both fields are INCLUDE columns on both vector indexes (P-INV-27), which is what makes
-    these predicates run *inside* the ANN scan: a 1%-selective prefix returns a full result
-    set, measured faster than the unfiltered scan, not starved (findings 0.5). Never filter
-    here on a field not in INCLUDE: the same query would return zero rows with no error.
+    Both fields are INCLUDE columns on both vector indexes (P-INV-27), so these predicates
+    run inside the ANN scan: a 1%-selective prefix returns a full result set (findings
+    0.5). Never filter here on a field outside INCLUDE: the query returns zero rows with
+    no error. Path patterns are absent on purpose: 19x here, about free client-side.
     """
     parts = []
     if subtree:
         pattern = like_prefix(k.nfc(subtree.lstrip("/").removeprefix("./")))
         parts.append(f"{alias}.relativePath LIKE {sql_string(pattern)} "
                      f"ESCAPE {sql_string(LIKE_ESCAPE)}")
-    if include:
-        # ".go" and "go" both mean .go files; stored extensions carry the dot (§4.2).
-        normalized = sorted({ext if ext.startswith(".") else "." + ext
-                             for ext in include if ext})
-        parts.append(f"{alias}.fileExtension IN [{', '.join(sql_string(e) for e in normalized)}]")
+    if include is not None and include.extensions:
+        wanted = sorted(set(include.extensions))
+        parts.append(f"{alias}.fileExtension IN [{', '.join(sql_string(e) for e in wanted)}]")
+    if exclude is not None and exclude.extensions:
+        excluded = sorted(set(exclude.extensions))
+        parts.append(f"{alias}.fileExtension NOT IN "
+                     f"[{', '.join(sql_string(e) for e in excluded)}]")
     return " AND ".join(parts)
 
 
@@ -181,7 +244,8 @@ def fusion_options(*, limit: int, weight_dense: float, weight_sparse: float) -> 
 
 def fusion_statement(keyspace: str, *, limit: int, arm_k: int, weight_dense: float,
                      weight_sparse: float, subtree: str = "",
-                     include: Sequence[str] = (), nprobes: int | None = None) -> str:
+                     include: FileFilter | None = None, nprobes: int | None = None,
+                     exclude: FileFilter | None = None) -> str:
     """The whole search, as one statement.
 
     The `WITH` clause is load-bearing: `$qv` and `$sq` are ordinary parameters outside the
@@ -196,17 +260,17 @@ def fusion_statement(keyspace: str, *, limit: int, arm_k: int, weight_dense: flo
     nprobes = NPROBES if nprobes is None else nprobes
     dense = dense_arm(keyspace, vector="cqv", limit=arm_k, nprobes=nprobes,
                       where=filter_clause("d", subtree=subtree,
-                                          include=include))
+                                          include=include, exclude=exclude))
     sparse = sparse_arm(keyspace, vector="csq", limit=arm_k, nprobes=nprobes,
                         where=filter_clause("s", subtree=subtree,
-                                            include=include))
+                                            include=include, exclude=exclude))
     return (f"WITH cqv AS ($qv), csq AS ($sq) "
             f"SELECT f.* FROM RECIPROCAL_FUSION({options}, ({dense}), ({sparse})) AS f")
 
 
 def single_arm_statement(keyspace: str, *, index: str, limit: int, subtree: str = "",
-                         include: Sequence[str] = (),
-                         nprobes: int | None = None) -> str:
+                         include: FileFilter | None = None, nprobes: int | None = None,
+                         exclude: FileFilter | None = None) -> str:
     """One arm, run directly: the degradation when only one index is servable. Fusing one
     list is the identity, so the engine has nothing to do."""
     from ..store.indexes import NPROBES
@@ -216,7 +280,8 @@ def single_arm_statement(keyspace: str, *, index: str, limit: int, subtree: str 
     alias = "d" if index == DENSE_INDEX else "s"
     return arm(keyspace, vector=vector, limit=limit,
                nprobes=NPROBES if nprobes is None else nprobes,
-               where=filter_clause(alias, subtree=subtree, include=include))
+               where=filter_clause(alias, subtree=subtree, include=include,
+                                   exclude=exclude))
 
 
 def local_rrf(rankings: Sequence[Sequence[str]], weights: Sequence[float],
@@ -287,15 +352,17 @@ def collapse_overlaps(hits: list[SearchHit]) -> list[SearchHit]:
 async def search(query: str, *, root: str | Path, settings: Settings,
                  store: CouchbaseStore, embedder: OllamaEmbedder,
                  limit: int = 10, compact: bool = False, subtree: str = "",
-                 include: Sequence[str] = ()) -> SearchResult:
+                 include: Sequence[str] = (),
+                 exclude: Sequence[str] = ()) -> SearchResult:
     """Search one indexed codebase.
 
-    `store` and `embedder` are supplied open: a search must not pay for a connection, and
-    the MCP server holds one for the life of the process.
+    `store` and `embedder` are supplied open, because a search must not pay for a
+    connection: the MCP server holds one for the life of the process.
 
-    `subtree` scopes to a subtree and `include` to file extensions or path fragments; both
-    are pushed into each ANN arm (findings 0.5), so a filtered search is a narrower scan
-    rather than a wider scan post-filtered down.
+    `subtree` is pushed into each ANN arm (findings 0.5), so a scoped search is a narrower
+    scan, not a wider one post-filtered. `include` and `exclude` share one grammar:
+    extensions go into SQL, path patterns run client-side over a wider fusion, for the
+    reasons measured in `FileFilter`.
     """
     if limit < 1:
         # The engine validates this too, but its message arrives buried inside a generic
@@ -319,8 +386,13 @@ async def search(query: str, *, root: str | Path, settings: Settings,
                                           verify=False)).require()
 
     keyspace = store.keyspace(collection)
-    arm_k = settings.arm_k(limit)
-    fetch = limit + OVERFETCH
+    inclusions = parse_filter(include)
+    exclusions = parse_filter(exclude)
+    # A client-side exclusion can only remove rows, so the fusion has to be asked for
+    # enough of them that `limit` survivors remain. Cheap on the covered plan.
+    fetch = (min(limit * PATH_EXCLUDE_FETCH_FACTOR + OVERFETCH, MAX_FETCH)
+             if exclusions.paths or inclusions.paths else limit + OVERFETCH)
+    arm_k = max(settings.arm_k(limit), fetch)
 
     dense_vector, sparse_pair, document_count = await _query_vectors(
         query, store, collection, embedder, want_sparse=servable.sparse)
@@ -342,30 +414,34 @@ async def search(query: str, *, root: str | Path, settings: Settings,
         parameters["sq"] = sparse_pair
 
     # Three executions, one contract: `scored` is `(id, fused score)` best-first, and the
-    # statement that ran is the one whose plan was asserted (P-INV-24), cached so the
-    # guard costs one EXPLAIN per shape per collection per process.
-    # A filtered statement plans differently (index spans join the vector scan), so it is
-    # a distinct shape to the plan-assertion cache.
-    filtered = ":filtered" if (subtree or include) else ""
+    # statement that ran is the statement whose plan was asserted (P-INV-24), cached so
+    # the guard costs one EXPLAIN per shape per collection per process.
+    # A filtered statement plans differently (index spans join the vector scan), so it
+    # is a distinct shape to the plan-assertion cache. Likewise an exclusion statement
+    # must never reuse an include-only assertion (P-INV-24).
+    filtered = "".join((":p" if subtree else "", ":i" if inclusions.extensions else "",
+                        ":x" if exclusions.extensions else ""))
     if len(arms) == 2 and settings.fusion == "client":
         scored = await _client_fusion(store, manager, keyspace, parameters,
                                       settings=settings, arm_k=arm_k, fetch=fetch,
-                                      subtree=subtree, include=include,
-                                      filtered=filtered, nprobes=nprobes)
+                                      subtree=subtree, include=inclusions,
+                                      filtered=filtered, nprobes=nprobes,
+                                      exclude=exclusions)
     elif len(arms) == 2:
         statement = fusion_statement(
             keyspace, limit=fetch, arm_k=arm_k,
             weight_dense=settings.fusion_weight_dense,
             weight_sparse=settings.fusion_weight_sparse,
-            subtree=subtree, include=include, nprobes=nprobes)
+            subtree=subtree, include=inclusions, nprobes=nprobes,
+            exclude=exclusions)
         await manager.verify_once(f"search:fused{filtered}", statement, expect=arms,
                                   parameters=parameters)
         rows = await store.query(statement, named_parameters=parameters)
         scored = [(row["id"], row["score"]) for row in rows]
     else:
         statement = single_arm_statement(keyspace, index=arms[0], limit=max(arm_k, fetch),
-                                         subtree=subtree, include=include,
-                                         nprobes=nprobes)
+                                         subtree=subtree, include=inclusions,
+                                         nprobes=nprobes, exclude=exclusions)
         await manager.verify_once(f"search:arm:{arms[0]}{filtered}", statement,
                                   expect=arms[0], parameters=parameters)
         rows = await store.query(statement, named_parameters=parameters)
@@ -375,7 +451,8 @@ async def search(query: str, *, root: str | Path, settings: Settings,
         # scorer and lands on the same scale as a fused result.
         scored = local_rrf([[row["id"] for row in rows]], (weight,))[:fetch]
 
-    hits = await _hydrate(store, collection, scored, limit=limit, compact=compact)
+    hits = await _hydrate(store, collection, scored, limit=limit, compact=compact,
+                          include=inclusions, exclude=exclusions)
     return SearchResult(
         query=query, codebase_path=str(resolved), collection=collection, hits=hits,
         arms=arms, fusion=settings.fusion if len(arms) == 2 else arms[0],
@@ -385,8 +462,9 @@ async def search(query: str, *, root: str | Path, settings: Settings,
 
 async def _client_fusion(store: CouchbaseStore, manager: IndexManager, keyspace: str,
                          parameters: dict, *, settings: Settings, arm_k: int, fetch: int,
-                         subtree: str = "", include: Sequence[str] = (),
+                         subtree: str = "", include: FileFilter | None = None,
                          filtered: str = "", nprobes: int | None = None,
+                         exclude: FileFilter | None = None,
                          ) -> list[tuple[str, float]]:
     """Two parameterised arms in parallel, fused here (`CBCODESEARCH_FUSION=client`, §12.7).
 
@@ -397,10 +475,10 @@ async def _client_fusion(store: CouchbaseStore, manager: IndexManager, keyspace:
     """
     dense_statement = single_arm_statement(keyspace, index=DENSE_INDEX, limit=arm_k,
                                            subtree=subtree, include=include,
-                                           nprobes=nprobes)
+                                           nprobes=nprobes, exclude=exclude)
     sparse_statement = single_arm_statement(keyspace, index=SPARSE_INDEX, limit=arm_k,
                                             subtree=subtree, include=include,
-                                            nprobes=nprobes)
+                                            nprobes=nprobes, exclude=exclude)
     await manager.verify_once(f"search:arm:{DENSE_INDEX}{filtered}", dense_statement,
                               expect=DENSE_INDEX, parameters={"qv": parameters["qv"]})
     await manager.verify_once(f"search:arm:{SPARSE_INDEX}{filtered}", sparse_statement,
@@ -442,7 +520,8 @@ async def _query_vectors(query: str, store: CouchbaseStore, collection: str,
 
 async def _hydrate(store: CouchbaseStore, collection: str,
                    scored: list[tuple[str, float]], *, limit: int,
-                   compact: bool) -> list[SearchHit]:
+                   compact: bool, include: FileFilter | None = None,
+                   exclude: FileFilter | None = None) -> list[SearchHit]:
     """Fetch the fused ids over KV and shape them (P9).
 
     A missing id is not an error: a document deleted between the scan and this read is
@@ -455,6 +534,10 @@ async def _hydrate(store: CouchbaseStore, collection: str,
     for identifier, score in scored:
         document = documents.get(identifier)
         if document is None:
+            continue
+        relative_path = document["relativePath"]
+        if ((include is not None and include.paths and not include.matches(relative_path))
+                or (exclude is not None and exclude.matches(relative_path))):
             continue
         hits.append(SearchHit(
             rank=0, score=score,
