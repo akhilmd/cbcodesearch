@@ -15,8 +15,6 @@ import sys
 from . import __version__, logging_setup
 
 _NOT_YET = {
-    "status": "1.3",
-    "delete": "2.x",
     "bench": "8.x",
 }
 
@@ -120,7 +118,7 @@ def index_main(codebases: list[str], settings, *, rebuild: bool = False,
         print(f"  collection {result.collection}, {result.dimension} dimensions, "
               f"{result.fingerprint}")
         _print_failures(result.failures)
-    return 0
+    return 1 if any(run_.error for run_ in synced.runs) else 0
 
 
 def _print_failures(failures) -> None:
@@ -245,6 +243,77 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def status_main(codebase: str | None, settings) -> int:
+    """`cbcodesearch status [codebase]`. The same report the `status` tool returns, so the user
+    and the agent are never told different stories about one collection."""
+    import asyncio
+
+    from .status import all_statuses, render_all, status_for
+    from .store.couchbase import CouchbaseStore, StoreError
+
+    async def run() -> int:
+        store = CouchbaseStore(settings)
+        await store.open()
+        try:
+            if codebase is None:
+                print(render_all(await all_statuses(store), roots=settings.roots))
+                return 0
+            from .server import _meta_for
+
+            meta = await _meta_for(store, codebase)
+            if meta is None:
+                print(f"{codebase} is not indexed on this machine. "
+                      f"Run `cbcodesearch index {codebase}` to make it searchable.")
+                return 1
+            print((await status_for(store, meta)).describe())
+            return 0
+        finally:
+            await store.close()
+
+    try:
+        return asyncio.run(run())
+    except StoreError as exc:
+        print(f"cbcodesearch status: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        detail = str(exc) or type(exc).__name__
+        print(f"cbcodesearch status: could not read status ({detail}). Run `cbcodesearch doctor`.",
+              file=sys.stderr)
+        return 1
+
+
+def delete_main(codebase: str, settings) -> int:
+    """`cbcodesearch delete <codebase>`. Drops the collection: chunks, vector indexes, sync state."""
+    import asyncio
+
+    from .store import keys as k
+    from .store.couchbase import CouchbaseStore, StoreError
+
+    async def run() -> int:
+        store = CouchbaseStore(settings)
+        await store.open()
+        try:
+            collection = k.collection_name(k.resolve_root(codebase))
+            if not await store.drop_collection(collection):
+                print(f"{codebase} was not indexed on this machine; nothing to delete.")
+                return 0
+            print(f"dropped the index for {codebase} (collection {collection})")
+            print("  indexing it again costs the whole embedding run")
+            return 0
+        finally:
+            await store.close()
+
+    try:
+        return asyncio.run(run())
+    except StoreError as exc:
+        print(f"cbcodesearch delete: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        detail = str(exc) or type(exc).__name__
+        print(f"cbcodesearch delete: could not delete {codebase} ({detail}).", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
@@ -256,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
     # Guard only the stdio transport: every other command legitimately writes to stdout.
     logging_setup.install(guard_stdout=(command == "serve"))
 
-    if command in ("serve", "doctor", "index", "search"):
+    if command in ("serve", "doctor", "index", "search", "status", "delete"):
         # Imported here, not at module scope: `--version` and `--help` must not pay for
         # the MCP SDK or the Couchbase client, nor be broken by a failure inside them.
         from .config import ValidationError_, load_settings
@@ -291,6 +360,12 @@ def main(argv: list[str] | None = None) -> int:
                                limit=args.limit, compact=args.compact,
                                subtree=args.subtree,
                                include=tuple(args.include))
+
+        if command == "status":
+            return status_main(args.codebase, settings)
+
+        if command == "delete":
+            return delete_main(args.codebase, settings)
 
         from .doctor import main as doctor_main
 

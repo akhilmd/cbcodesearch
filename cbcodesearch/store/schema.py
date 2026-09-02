@@ -355,6 +355,10 @@ class SyncState:
     #: next sync repairs it whether or not that pass changes anything; without the mark, a
     #: quiet corpus would stay unsearchable until someone re-indexed it by hand.
     rebuild_pending: bool = False
+    #: When the vector indexes were last built or retrained. Not derivable from the
+    #: cluster (neither `system:indexes` nor the index service records a build time), so
+    #: the pass that builds them is the only thing that can record it.
+    indexes_built_at: str = ""
 
     def __post_init__(self) -> None:
         self.last_sync_at = self.last_sync_at or utc_now()
@@ -371,6 +375,7 @@ class SyncState:
             "fullHashCounter": self.full_hash_counter,
             "churnSinceBuild": self.churn_since_build,
             "rebuildPending": self.rebuild_pending,
+            "indexesBuiltAt": self.indexes_built_at,
         }
 
     @classmethod
@@ -386,6 +391,7 @@ class SyncState:
             churn_since_build=dict(document.get("churnSinceBuild")
                                    or {"inserts": 0, "deletes": 0, "revectors": 0}),
             rebuild_pending=bool(document.get("rebuildPending", False)),
+            indexes_built_at=document.get("indexesBuiltAt", ""),
         )
 
 

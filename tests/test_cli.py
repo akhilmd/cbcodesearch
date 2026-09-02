@@ -44,9 +44,10 @@ def test_no_arguments_defaults_to_serve():
 
 
 def test_unimplemented_commands_say_which_step_implements_them():
-    proc = run_cli("status")
+    """`bench` is the last stub; `status` and `delete` became real in step 7.0."""
+    proc = run_cli("bench", "/repo")
     assert proc.returncode == 2
-    assert "not implemented yet (lands in step 1.3)" in proc.stderr
+    assert "not implemented yet (lands in step 8.x)" in proc.stderr
 
 
 def test_index_against_an_unreachable_stack_is_one_line_not_a_traceback():
@@ -75,6 +76,7 @@ def test_every_documented_command_parses():
         ["serve"], ["doctor"], ["index"], ["index", "/repo"],
         ["index", "/repo", "--rebuild"], ["index", "/a", "/b"], ["index", "/a", "--rehash"],
         ["search", "how are leases renewed"], ["search", "q", "--limit", "5"],
+        ["search", "q", "--include", ".go"],
         ["status"], ["status", "/repo"], ["delete", "/repo"], ["bench", "/repo"],
     ]
     for argv in cases:

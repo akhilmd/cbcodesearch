@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -32,6 +33,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__, logging_setup
 from .config import Settings, load_settings
+from .status import render_all
+from .store import keys as k
 
 log = logging.getLogger(__name__)
 
@@ -100,12 +103,6 @@ Permanently delete a codebase's index: its chunks, its vector indexes and its sy
 state. Searching it afterwards needs a full rebuild (`index` again), which costs the
 whole embedding run. Destructive and not undoable: confirm with the user first.
 """
-
-_NOT_IMPLEMENTED = {
-    "index": "4.4",
-    "status": "2.x",
-    "delete": "2.x",
-}
 
 
 class Runtime:
@@ -197,14 +194,65 @@ def format_search_result(result, *, filtered: bool = False) -> str:
     return "\n\n".join(blocks)
 
 
-def _todo(tool: str) -> ToolError:
-    """An honest failure. A tool that quietly returns nothing teaches an agent that the
-    codebase is empty, which is worse than an error it can report."""
-    step = _NOT_IMPLEMENTED[tool]
-    return ToolError(
-        f"cbcodesearch: {tool} is not implemented yet (lands in step {step} of the build). "
-        "The server is running and the tool contract is final; the behaviour is not."
-    )
+async def _meta_for(store, path: str):
+    """The `__meta__` of one codebase, or None when this machine has not indexed it.
+
+    Matched on the *resolved* path, so `~/repo`, `repo/.` and a symlinked route all find
+    the same collection rather than reporting "not indexed" at a path that plainly is.
+    """
+    from .search.hybrid import indexed_codebases
+
+    try:
+        wanted = str(k.resolve_root(path))
+    except OSError:
+        return None
+    for meta in await indexed_codebases(store):
+        if meta.codebase_path == wanted:
+            return meta
+    return None
+
+
+def _index_targets(runtime, codebase: str | None) -> list[Path]:
+    """The directories `index` acts on: the named one, or every workspace root."""
+    if codebase is None:
+        roots = list(runtime.roots.current())
+        if not roots:
+            raise ToolError("cbcodesearch: nothing to index. This server has no workspace roots: "
+                            "pass an absolute path, or set CBCODESEARCH_ROOTS.")
+        return roots
+    target = Path(codebase).expanduser()
+    if not target.is_dir():
+        raise ToolError(f"cbcodesearch: no such directory: {codebase}. Pass the codebase's "
+                        f"absolute path.")
+    return [target]
+
+
+async def _index_one(runtime, target: Path, *, rehash: bool):
+    """Sync an indexed codebase, or start its first build.
+
+    Which of the two it is belongs to the server, not the caller: the tool is one verb
+    and the first call on a codebase is simply the one that has nothing to sync yet.
+    """
+    from .store.couchbase import NotIndexed
+
+    try:
+        run = await runtime.coordinator.sync(target, rehash=rehash)
+    except NotIndexed:
+        run = await runtime.coordinator.index(target)
+    # It joins this server's sync list, so the timer keeps it current from now on even if
+    # the client never advertises it as a workspace root (P15).
+    runtime.roots.remember(target)
+    return run
+
+
+def _index_report(runs) -> str:
+    """One line per codebase, then what to do next while a build is still running."""
+    lines = [run.summary() for run in runs]
+    if any(run.background or run.joined for run in runs):
+        lines.append("Documents load first and the vector indexes build after, so a "
+                     "codebase becomes searchable only once status reports both online.")
+        lines.append("Poll status for progress.")
+    return "\n".join(lines)
 
 
 _roots_reported = False
@@ -366,23 +414,15 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             rehash: re-hash every file instead of trusting size and mtime.
         """
         from .embed.ollama import EmbeddingError
-        from .pipeline.scheduler import sync_all
         from .store.couchbase import StoreError
 
         runtime: Runtime = context.request_context.lifespan_context["runtime"]
         await update_roots(runtime, context.session)
-
-        # No codebase means "everything this server is responsible for" (P15): in a
-        # single-folder workspace the one obvious thing, in a multi-root one all of them,
-        # so an agent never has to know which root it is standing in.
-        paths = [codebase] if codebase else [str(root) for root in runtime.roots.current()]
-        if not paths:
-            raise ToolError(
-                "cbcodesearch: nothing to index. This server has no workspace roots: "
-                "pass an absolute path, or set CBCODESEARCH_ROOTS.")
-
         try:
-            report = await sync_all(runtime.coordinator, paths, rehash=rehash)
+            targets = _index_targets(runtime, codebase)
+            runs = [await _index_one(runtime, target, rehash=rehash) for target in targets]
+        except ToolError:
+            raise
         except (StoreError, EmbeddingError) as exc:
             raise ToolError(f"cbcodesearch: {exc}") from exc
         except Exception as exc:
@@ -391,17 +431,7 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                 f"cbcodesearch: index failed ({detail}). The Couchbase or Ollama stack may be "
                 f"unreachable. Run `cbcodesearch doctor` to see which."
             ) from exc
-        lines = [run.summary() for run in report.runs]
-        if report.unindexed:
-            # A first build lands in its own step. One unindexed folder must not hide the
-            # roots that did sync, so it is a line in the report; alone, it is the honest
-            # failure of the call.
-            note = (f"{_todo('index').args[0]} Not indexed yet: "
-                    f"{', '.join(report.unindexed)}.")
-            if not lines:
-                raise ToolError(note)
-            lines.append(note)
-        return "\n".join(lines)
+        return _index_report(runs)
 
     @server.tool(name="status", description=STATUS_DESCRIPTION)
     async def status(context: Context, codebase: str | None = None) -> str:
@@ -411,22 +441,60 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             codebase: one codebase, by absolute path. Omit to list every indexed
                 codebase.
         """
-        # The tool itself lands in its own step, but the roots probe is live now, and
-        # echoing the sync list is the only way to see it: the client relays our stderr
-        # only around startup.
+        from .status import all_statuses, status_for
+        from .store.couchbase import StoreError
+
         runtime: Runtime = context.request_context.lifespan_context["runtime"]
         await update_roots(runtime, context.session)
-        raise ToolError(f"{_todo('status').args[0]} "
-                        f"Sync list: {runtime.roots.describe()}.")
+        try:
+            store, _ = await runtime.clients()
+            if codebase is None:
+                statuses = await all_statuses(store)
+                return render_all(statuses, roots=runtime.roots.current())
+
+            meta = await _meta_for(store, codebase)
+            if meta is None:
+                run = runtime.coordinator.last_run(codebase)
+                failed = f" The last attempt failed: {run.error}" if run and run.error \
+                    else ""
+                return (f"{codebase} is not indexed on this machine.{failed}\n"
+                        f"Call index with its absolute path to make it searchable.")
+            run = runtime.coordinator.last_run(meta.codebase_path)
+            return (await status_for(store, meta,
+                                     error=run.error if run else "")).describe()
+        except StoreError as exc:
+            raise ToolError(f"cbcodesearch: {exc}") from exc
+        except Exception as exc:
+            detail = str(exc) or type(exc).__name__
+            raise ToolError(
+                f"cbcodesearch: could not read status ({detail}). Run `cbcodesearch doctor` to "
+                f"check Couchbase."
+            ) from exc
 
     @server.tool(name="delete", description=DELETE_DESCRIPTION)
-    async def delete(codebase: str) -> str:
+    async def delete(context: Context, codebase: str) -> str:
         """Delete a codebase's index entirely.
 
         Args:
             codebase: the codebase whose index should be dropped, by absolute path.
         """
-        raise _todo("delete")
+        from .store.couchbase import StoreError
+
+        runtime: Runtime = context.request_context.lifespan_context["runtime"]
+        try:
+            store, _ = await runtime.clients()
+            collection = k.collection_name(k.resolve_root(codebase))
+            dropped = await store.drop_collection(collection)
+        except StoreError as exc:
+            raise ToolError(f"cbcodesearch: {exc}") from exc
+        except Exception as exc:
+            detail = str(exc) or type(exc).__name__
+            raise ToolError(f"cbcodesearch: could not delete {codebase} ({detail}).") from exc
+        if not dropped:
+            return f"{codebase} was not indexed on this machine; nothing to delete."
+        return (f"Dropped the index for {codebase} (collection {collection}): its chunks, "
+                f"vector indexes and sync state are gone. Indexing it again costs the whole "
+                f"embedding run.")
 
     return server
 

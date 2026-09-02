@@ -80,17 +80,21 @@ async def test_tool_schemas_match_the_spec_signatures(tmp_path):
 
 
 async def test_a_call_is_answered_and_fails_honestly(tmp_path):
-    """Not-implemented must be an error, not an empty result: an agent told 'no matches'
-    would conclude the code does not exist and act on that."""
+    """A failure must be an error, not an empty result: an agent told 'no matches' would
+    conclude the code does not exist and act on that.
+
+    Indexing a path that is not a directory is the cheapest real failure to provoke: it
+    is caught before anything connects, so this stays a transport test."""
     async with serve_session(tmp_path) as (client, _, _):
-        result = await client.call_tool("status", {})
+        result = await client.call_tool("index",
+                                        {"codebase": "/no/such/repo/here"})
 
         # A ToolError comes back as a RESULT flagged is_error, not a protocol error, so
         # the agent sees the text and can relay it. That is what we want.
         assert result.is_error is True
         message = result.content[0].text
-        assert "not implemented yet" in message
-        assert "2.x" in message  # names the step, so the failure is diagnosable
+        assert "no such directory" in message
+        assert "/no/such/repo/here" in message  # names it, so the failure is diagnosable
 
 
 async def test_index_with_no_roots_and_no_codebase_says_what_to_do(tmp_path):
@@ -219,6 +223,26 @@ async def test_live_search_over_the_real_transport(tmp_path):
     corpus = Path("~/mirrors/plasma").expanduser()
     if not env_file.is_file() or not corpus.is_dir():
         pytest.skip("no .env.local, or the pinned corpus is not on this machine")
+
+    # Being on disk is not enough: this searches a real index, so the precondition is
+    # that the corpus is *indexed on this cluster*. Without the check, an emptied cluster
+    # fails the test instead of skipping it, which reads as a regression and is not one.
+    from cbcodesearch.config import load_settings
+    from cbcodesearch.store import keys as k
+    from cbcodesearch.store.couchbase import CouchbaseStore
+
+    settings = load_settings(env_file=str(env_file))
+    store = CouchbaseStore(settings)
+    try:
+        await store.open()
+        indexed = k.collection_name(k.resolve_root(corpus)) in \
+            await store.list_collections()
+    except Exception:  # noqa: BLE001 - no cluster is a skip, not a failure
+        indexed = False
+    finally:
+        await store.close()
+    if not indexed:
+        pytest.skip("the plasma corpus is not indexed on this cluster")
 
     errlog_path = tmp_path / "stderr.log"
     with errlog_path.open("w+") as errlog:

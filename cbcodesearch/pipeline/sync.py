@@ -595,6 +595,13 @@ async def _write_state(store, collection: str, state: SyncState | None,
         "churnSinceBuild": churn.to_document(),
         "rebuildPending": result.rebuild_pending,
     }
+    # Only a pass that actually built something moves this; otherwise the stored value
+    # carries forward, because "when were the indexes last built" must survive every
+    # ordinary sync in between.
+    built_at = (utc_now() if (result.indexes_built or result.codebook_rebuilt)
+                else (state.indexes_built_at if state else ""))
+    if built_at:
+        counters["indexesBuiltAt"] = built_at
 
     if cas and _tree_is_current(previous, diff.tree):
         # The common case on a timer: bump the counters and leave the megabytes alone.
@@ -616,7 +623,8 @@ async def _write_state(store, collection: str, state: SyncState | None,
                          last_result=counters["lastResult"],
                          full_hash_counter=counters["fullHashCounter"],
                          churn_since_build=churn.to_document(),
-                         rebuild_pending=result.rebuild_pending).to_document()
+                         rebuild_pending=result.rebuild_pending,
+                         indexes_built_at=built_at).to_document()
     if not await store.write_document(collection, k.SYNC_KEY, document, cas):
         # Another server synced the same codebase while we did. Its snapshot is as valid
         # as ours would have been, and this one is an accelerator: nothing to repair.

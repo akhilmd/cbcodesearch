@@ -181,11 +181,35 @@ def _fake_lease(monkeypatch):
     FakeLeaseManager.published = None
 
 
-def coordinator(sync, **kwargs) -> Coordinator:
+def coordinator(sync, index=None, **kwargs) -> Coordinator:
     async def clients():
         return object(), object()
 
-    return Coordinator(settings(**kwargs), clients=clients, sync=sync)
+    return Coordinator(settings(**kwargs), clients=clients, sync=sync,
+                       index=index or indexer())
+
+
+def indexer(*, delay: float = 0.0, raises: Exception | None = None,
+            calls: list | None = None):
+    """A stand-in for the bulk index path, reporting progress the way it really does:
+    chunks and embeddings, not only files."""
+    async def run(path, config, *, rebuild=False, store=None, embedder=None,
+                  on_progress=None):
+        if calls is not None:
+            calls.append((str(path), rebuild))
+        if on_progress is not None:
+            from cbcodesearch.pipeline.indexer import IndexProgress
+            on_progress(IndexProgress(stage="indexing", files_done=2, files_total=8,
+                                      chunks_seen=40, embedded=25))
+        if delay:
+            await asyncio.sleep(delay)
+        if raises is not None:
+            raise raises
+        from cbcodesearch.pipeline.indexer import IndexResult
+        return IndexResult(codebase_path=str(path), collection="code_x", dimension=4,
+                           fingerprint="cfg:test", stored=40)
+
+    return run
 
 
 def syncer(*, delay: float = 0.0, raises: Exception | None = None, calls: list | None = None):
@@ -538,3 +562,87 @@ def test_a_run_that_happened_reports_the_sync_summary():
 
 def test_a_joined_run_with_no_progress_yet_still_says_something():
     assert "already in progress" in Run(path="/repo", joined=True).summary()
+
+
+# -- the index path: background, coalesced, and answerable (step 7.0) ----------------------
+
+
+async def test_a_first_index_returns_before_it_finishes(tmp_path):
+    """§7.1: a first index is minutes to hours of embedding, so the tool must not hold
+    an agent's call open for it. The run is reported as started, not as done."""
+    calls: list = []
+    coord = coordinator(syncer(), indexer(delay=0.2, calls=calls))
+
+    run = await coord.index(tmp_path)
+
+    assert run.background and not run.ran
+    assert "in the background" in run.summary()
+    assert run.duration_seconds < 0.2, "it waited for the work"
+    await asyncio.sleep(0.3)
+    assert calls == [(str(tmp_path.resolve()), False)], "the work still happened"
+
+
+async def test_the_finished_index_is_remembered_for_status(tmp_path):
+    """A background run has no caller to return to, so its outcome has to be kept
+    somewhere `status` can find it."""
+    coord = coordinator(syncer(), indexer())
+
+    await coord.index(tmp_path)
+    await asyncio.sleep(0.05)
+
+    last = coord.last_run(tmp_path)
+    assert last is not None and last.ran and not last.error
+
+
+async def test_a_background_index_that_fails_is_not_lost(tmp_path):
+    """The failure that matters most: nothing awaits this task, so without capture the
+    exception is collected in silence and the user is left with an empty index and no
+    explanation."""
+    coord = coordinator(syncer(), indexer(raises=RuntimeError("ollama is down")))
+
+    await coord.index(tmp_path)
+    await asyncio.sleep(0.05)
+
+    last = coord.last_run(tmp_path)
+    assert last is not None and "ollama is down" in last.error
+
+
+async def test_a_timer_tick_during_a_first_index_joins_it(tmp_path):
+    """One `_running` map for both operations. Keyed separately, a sync would run
+    *alongside* the index and the two would fight over the same manifests."""
+    sync_calls: list = []
+    coord = coordinator(syncer(calls=sync_calls), indexer(delay=0.2))
+
+    await coord.index(tmp_path)
+    run = await coord.sync(tmp_path)
+
+    assert run.joined and not run.ran
+    assert sync_calls == [], "we synced on top of a running index"
+    await asyncio.sleep(0.3)
+
+
+async def test_the_index_publishes_chunk_progress_into_the_lease(tmp_path):
+    """Files alone under-report: embedding is the slow part, so a skipping server must
+    be able to say how many chunks have actually been vectorised (§6.2)."""
+    coord = coordinator(syncer(), indexer())
+
+    await coord.index(tmp_path)
+    await asyncio.sleep(0.05)
+
+    published = FakeLeaseManager.published
+    assert published is not None
+    assert (published.chunks_seen, published.embedded) == (40, 25)
+    assert published.stage == "indexing"
+
+
+async def test_indexing_releases_the_path_when_it_finishes(tmp_path):
+    """Without the release a completed index would look forever like a run in flight,
+    and every later call would join a task that is already done."""
+    coord = coordinator(syncer(), indexer())
+
+    await coord.index(tmp_path)
+    await asyncio.sleep(0.05)
+
+    assert coord.in_flight(tmp_path) is None
+    second = await coord.index(tmp_path)
+    assert second.background and not second.joined
