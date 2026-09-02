@@ -223,6 +223,117 @@ def test_a_degraded_result_with_hits_carries_the_note():
     assert "NOTE: one search leg is unavailable" in text
 
 
+def _status(**overrides):
+    from cbcodesearch.status import CodebaseStatus
+
+    base = {"codebase_path": "/repo", "collection": "code_x",
+            "states": {"ix_primary": "online", "ix_dense": "online",
+                       "ix_sparse": "online"}}
+    return CodebaseStatus(**{**base, **overrides})
+
+
+def _index_run(error: str = ""):
+    from cbcodesearch.pipeline.indexer import IndexResult
+    from cbcodesearch.pipeline.scheduler import Run
+
+    return Run(path="/repo", error=error,
+               result=IndexResult(codebase_path="/repo", collection="code_x",
+                                  dimension=4, fingerprint="f"))
+
+
+class _Coordinator:
+    def __init__(self, *runs):
+        self._runs = runs
+
+    def recent_runs(self):
+        return self._runs
+
+
+def test_a_building_status_tells_the_agent_to_poll_and_relay():
+    """The first real run paced itself with ten-minute silences while the user watched a
+    spinner (findings 2026-09-02): the guidance rides in the reply itself."""
+    from cbcodesearch.server import _status_coda
+
+    coda = _status_coda([_status(states={"ix_dense": "building"})], fresh_index=False)
+    assert "in about a minute" in coda
+    assert "show the user" in coda
+
+
+def test_a_routine_sync_lease_on_a_searchable_codebase_is_not_building():
+    """The 5-minute timer holds leases all day; 'still building' over one would be
+    both wrong and permanent."""
+    from cbcodesearch.server import _status_coda
+    from cbcodesearch.store.schema import Lease
+
+    assert _status_coda([_status(lease=Lease(holder="h"))], fresh_index=False) == ""
+    # And with a build just finished, the same routine lease still reads as done: the
+    # verify hint, never the building one.
+    coda = _status_coda([_status(lease=Lease(holder="h"))], fresh_index=True)
+    assert "Still building" not in coda and "confirm" in coda
+
+
+def test_a_lease_on_an_unsearchable_codebase_reads_as_building():
+    from cbcodesearch.server import _status_coda
+    from cbcodesearch.store.schema import Lease
+
+    coda = _status_coda([_status(states={}, lease=Lease(holder="h"))], fresh_index=False)
+    assert "Still building" in coda
+
+
+def test_a_fresh_build_reaching_all_searchable_suggests_one_verifying_search():
+    """The first indexing session declared success without ever running a search."""
+    from cbcodesearch.server import _fresh_index, _status_coda
+
+    fresh = _fresh_index(_Coordinator(_index_run()))
+    assert fresh is True
+    coda = _status_coda([_status()], fresh_index=fresh)
+    assert "search" in coda and "confirm" in coda
+
+
+def test_a_status_call_with_no_fresh_build_stays_quiet():
+    from cbcodesearch.server import _fresh_index, _status_coda
+
+    assert _status_coda([_status()], fresh_index=False) == ""
+    assert _fresh_index(_Coordinator()) is False
+
+
+def test_a_failed_index_is_not_a_fresh_build():
+    from cbcodesearch.server import _fresh_index
+
+    assert _fresh_index(_Coordinator(_index_run(error="boom"))) is False
+
+
+def test_an_ordinary_sync_is_not_a_fresh_build():
+    """The timer syncs all day; only a completed *index* earns the verify hint."""
+    from cbcodesearch.pipeline.scheduler import Run
+    from cbcodesearch.pipeline.sync import SyncResult
+    from cbcodesearch.server import _fresh_index
+
+    synced = Run(path="/repo", result=SyncResult(codebase_path="/repo",
+                                                 collection="code_x"))
+    assert _fresh_index(_Coordinator(synced)) is False
+
+
+def test_the_verify_hint_needs_every_codebase_searchable():
+    """A fresh build beside a dead one is not 'ready', and the dead one (no states, no
+    lease) is not 'building' either, so the coda stays silent rather than cheerful."""
+    from cbcodesearch.server import _status_coda
+
+    dead = _status(codebase_path="/other", collection="code_y", states={})
+    assert "confirm" not in _status_coda([_status(), dead], fresh_index=True)
+
+
+def test_an_empty_listing_never_earns_the_verify_hint():
+    from cbcodesearch.server import _status_coda
+
+    assert _status_coda([], fresh_index=True) == ""
+
+
+def test_the_index_description_teaches_the_relay_cadence():
+    assert "once a minute" in INDEX_DESCRIPTION
+    assert "cannot see tool results" in INDEX_DESCRIPTION
+
+
 async def test_live_search_over_the_real_transport(tmp_path):
     """The whole product, end to end: a real client process asks the real server for
     code, and the answer comes from the real cluster. Everything else in this file runs

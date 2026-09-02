@@ -210,6 +210,10 @@ class Coordinator:
     def last_run(self, path: str | Path) -> Run | None:
         return self._last.get(str(k.resolve_root(path)))
 
+    def recent_runs(self) -> tuple[Run, ...]:
+        """Every finished run this process remembers, one per codebase (the latest)."""
+        return tuple(self._last.values())
+
     async def sync(self, path: str | Path, *, rehash: bool = False,
                    on_progress: Callable[[IndexProgress], None] | None = None) -> Run:
         """Sync one codebase, or explain who already is.

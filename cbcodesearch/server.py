@@ -22,6 +22,7 @@ which runs inside the claim.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import warnings
 from collections.abc import AsyncIterator
@@ -74,14 +75,16 @@ index; every later call syncs it incrementally. Omit `codebase` to cover every r
 the current workspace.
 
 A first build runs in the BACKGROUND and this returns promptly with a job handle. Poll
-`status` for progress and to learn when the codebase is actually searchable. Documents
-load first and the vector indexes build after, so a codebase can be fully loaded but not
-yet searchable.
+`status` about once a minute and relay each poll's progress lines to the user. They
+cannot see tool results, so your summary is their only view of a build that can take
+many minutes. Documents load first and the vector indexes build after, so a codebase can
+be fully loaded but not yet searchable.
 
 A sync is cheap and safe: unchanged content reuses its stored embeddings, a no-change
 sync costs milliseconds, and concurrent calls coalesce onto the one run. It is the
 freshness lever for one moment: you (or the user) just changed files and want the very
-next search to see them.
+next search to see them. A sync that outlasts a few seconds also returns early with
+progress; poll `status` for the rest.
 
 A first build needs the absolute path. `rehash=true` re-reads and re-hashes every file
 instead of trusting size and mtime; use it only when the change detector missed a file
@@ -195,6 +198,35 @@ def format_search_result(result, *, filtered: bool = False) -> str:
     return "\n\n".join(blocks)
 
 
+def _status_coda(statuses, *, fresh_index: bool) -> str:
+    """The line after a status report that says what to do next, when anything.
+
+    Agent guidance, so it belongs to the tool and never to `cbcodesearch status` on a terminal.
+    The poll-and-relay line exists because the first real run paced itself with ten-minute
+    silences while the user watched a spinner; the verify line because that run declared
+    success without ever running a search (findings 2026-09-02). A lease on an
+    already-searchable codebase is an ordinary sync, not a build: no guidance over routine
+    background work.
+    """
+    building = any(status.building or (status.lease is not None and not status.searchable)
+                   for status in statuses)
+    if building:
+        return ("\n\nStill building: check status again in about a minute and "
+                "show the user the progress above; they cannot see tool results.")
+    if fresh_index and statuses and all(status.searchable for status in statuses):
+        return ("\n\nAll searchable. Run one search query to confirm end-to-end, "
+                "and tell the user the index is ready.")
+    return ""
+
+
+def _fresh_index(coordinator) -> bool:
+    """Whether this process completed a first index: the moment the verify hint is for."""
+    from .pipeline.indexer import IndexResult
+
+    return any(isinstance(run.result, IndexResult) and not run.error
+               for run in coordinator.recent_runs())
+
+
 async def _meta_for(store, path: str):
     """The `__meta__` of one codebase, or None when this machine has not indexed it.
 
@@ -219,6 +251,11 @@ async def _meta_for(store, path: str):
     return None
 
 
+#: How long `index` waits for a sync before returning its progress instead. A tool call
+#: must not stay open for a long run (§7.1); the work continues and `status` reports it.
+INDEX_WAIT_SECONDS = 15
+
+
 async def _index_targets(runtime, codebase: str | None) -> list[Path]:
     """The directories `index` acts on: the named one, or every workspace root."""
     from .search.hybrid import is_explicit_path, resolve_indexed_path
@@ -241,30 +278,43 @@ async def _index_targets(runtime, codebase: str | None) -> list[Path]:
 
 
 async def _index_one(runtime, target: Path, *, rehash: bool):
-    """Sync an indexed codebase, or start its first build.
-
-    Which of the two it is belongs to the server, not the caller: the tool is one verb
-    and the first call on a codebase is simply the one that has nothing to sync yet.
-    """
+    """Sync an indexed codebase, or start its first build. Never waits long for either."""
+    from .pipeline.scheduler import Run
     from .store.couchbase import NotIndexed
 
+    coordinator = runtime.coordinator
+    task = asyncio.ensure_future(coordinator.sync(target, rehash=rehash))
     try:
-        run = await runtime.coordinator.sync(target, rehash=rehash)
+        run = await asyncio.wait_for(asyncio.shield(task), INDEX_WAIT_SECONDS)
+    except TimeoutError:
+        task.add_done_callback(_consume)
+        resolved = str(k.resolve_root(target))
+        run = Run(path=resolved, background=True, progress=coordinator.in_flight(resolved))
     except NotIndexed:
-        run = await runtime.coordinator.index(target)
-    # It joins this server's sync list, so the timer keeps it current from now on even if
-    # the client never advertises it as a workspace root (P15).
+        run = await coordinator.index(target)
+    # It joins this server's sync list, so the timer keeps it current even if the client
+    # never advertises it as a workspace root (P15).
     runtime.roots.remember(target)
     return run
 
 
+def _consume(task: asyncio.Task) -> None:
+    """Retrieve a detached task's outcome so a late failure is logged, not warned about."""
+    if task.cancelled():
+        return
+    if task.exception() is not None:
+        log.warning("background sync failed: %s", task.exception())
+
+
 def _index_report(runs) -> str:
-    """One line per codebase, then what to do next while a build is still running."""
+    """One line per codebase, then the relay guidance while any build is still running."""
     lines = [run.summary() for run in runs]
     if any(run.background or run.joined for run in runs):
-        lines.append("Documents load first and the vector indexes build after, so a "
-                     "codebase becomes searchable only once status reports both online.")
-        lines.append("Poll status for progress.")
+        lines.append("Documents load first and the vector indexes build after, so a codebase "
+                     "becomes searchable only once status reports both online.")
+        lines.append("Poll status about once a minute and show the user each poll's progress "
+                     "lines; they cannot see tool results, so your summaries are their only "
+                     "view of the build.")
     return "\n".join(lines)
 
 
@@ -471,7 +521,9 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             store, _ = await runtime.clients()
             if codebase is None:
                 statuses = await all_statuses(store)
-                return render_all(statuses, roots=runtime.roots.current())
+                return (render_all(statuses, roots=runtime.roots.current())
+                        + _status_coda(statuses,
+                                       fresh_index=_fresh_index(runtime.coordinator)))
 
             meta = await _meta_for(store, codebase)
             if meta is None:
@@ -481,8 +533,9 @@ def build_server(settings: Settings | None = None) -> MCPServer:
                 return (f"{codebase} is not indexed on this machine.{failed}\n"
                         f"Call index with its absolute path to make it searchable.")
             run = runtime.coordinator.last_run(meta.codebase_path)
-            return (await status_for(store, meta,
-                                     error=run.error if run else "")).describe()
+            report = await status_for(store, meta, error=run.error if run else "")
+            return report.describe() + _status_coda(
+                [report], fresh_index=_fresh_index(runtime.coordinator))
         except StoreError as exc:
             raise ToolError(f"cbcodesearch: {exc}") from exc
         except Exception as exc:

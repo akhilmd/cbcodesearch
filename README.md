@@ -176,17 +176,25 @@ your `CLAUDE.md`:
 ```markdown
 ## Code search
 
-Use the cbcodesearch MCP server's `search` for finding and understanding code in this
-repository; prefer it over grep/glob when the question is "where is X handled" or "how
-does Y work". It searches by meaning and by keyword at once, so one query usually
-replaces several rounds of grep-then-read. Read the files it points at rather than
+Default to the cbcodesearch MCP server's `search` for finding and understanding code in this
+repository. It is hybrid (meaning plus keyword, BM25), so it answers questions ("where is X
+handled", "how does Y work") and known-symbol lookups equally well: symbols are indexed
+case- and style-insensitively (`plasmaDump` ≡ `plasma_dump`, found from "parse config"
+too), and results rank defining and heavy-use sites first. If you are about to run
+`grep … | head`, that is a `search` query. Read the files it points at rather than
 scanning directories.
 
-Grep is still right for exhaustively listing every literal occurrence of a known string,
-and for a file edited seconds ago; call `index` first in that case.
+Use grep when its guarantees are the point: complete enumeration of every occurrence
+(renames, audits, counts), punctuation-exact or regex patterns (`err != nil`, log format
+strings), content that is not indexed (logs, gitignored files), or a file edited seconds
+ago (or call `index`, then search).
 
-At the start of a session, `status` lists what is actually indexed and searchable.
+At the start of a session, `status` lists what is indexed and searchable.
 ```
+
+The split is by *guarantee*, not by query type: ranked relevance is `search`'s,
+exhaustiveness and byte-exactness are grep's. A grep piped through `head` is asking for
+ranked top-k, which is what the index does properly.
 
 **Where to put it:** `./CLAUDE.md` in the repo (shared with the team, checked in),
 `./CLAUDE.local.md` (just you, gitignore it), or `~/.claude/CLAUDE.md` (every project on
