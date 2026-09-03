@@ -177,6 +177,33 @@ class Runtime:
             await store.close()
 
 
+def _filter_notes(result) -> tuple[str, str]:
+    """`(scope, note)`: what the reply says about `include` and `exclude`, if anything.
+
+    Extension filters run inside the index scan, so the caller still gets a full ranked
+    list drawn from a narrower corpus: nothing was hidden, and the report is a statement
+    of scope. Path patterns drop documents that would otherwise have been shown, so they
+    are suppression and get a count; without one an over-eager filter silently hides the
+    right answer.
+    """
+    included = getattr(result, "included", None)
+    excluded = getattr(result, "excluded", None)
+    scope = ""
+    if included is not None and included.extensions:
+        scope += f", only {', '.join(included.extensions)}"
+    if excluded is not None and excluded.extensions:
+        scope += f", excluding {', '.join(excluded.extensions)}"
+    note = ""
+    if result.suppressed:
+        by = []
+        for name, chosen in (("include", included), ("exclude", excluded)):
+            if chosen is not None and chosen.paths:
+                by.append(f"{name}=[{', '.join(repr(p) for p in chosen.paths)}]".replace("'", '"'))
+        note = (f"\nNOTE: {result.suppressed} hit(s) suppressed by {' and '.join(by)}. "
+                f"Drop it if the answer is missing.")
+    return scope, note
+
+
 def format_search_result(result, *, filtered: bool = False) -> str:
     """The string the agent reads. Locations first, snippets bounded (§8.7).
 
@@ -185,10 +212,11 @@ def format_search_result(result, *, filtered: bool = False) -> str:
     the usual reason a real thing is not found.
     """
     legs = "+".join(name.removeprefix("ix_") for name in result.arms)
+    scope, suppression = _filter_notes(result)
     if not result.hits:
         message = f'No results for "{result.query}" in {result.codebase_path}.'
         if filtered:
-            message += (" Filters were applied (subtree/include): "
+            message += (" Filters were applied (subtree/include/exclude); "
                         "try again without them.")
         return message
 
@@ -196,10 +224,11 @@ def format_search_result(result, *, filtered: bool = False) -> str:
               f'{result.codebase_path} ({legs}, {result.duration_ms:.0f} ms')
     if result.last_sync_at:
         header += f", index last synced {result.last_sync_at}"
-    header += ")"
+    header += f"{scope})"
     if result.degraded:
         header += "\nNOTE: one search leg is unavailable (index building?); " \
                   "results are from a single arm."
+    header += suppression
 
     blocks = [header]
     for hit in result.hits:

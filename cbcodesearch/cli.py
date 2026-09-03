@@ -210,6 +210,14 @@ def search_main(query: str, codebase: str, settings, *, limit: int = 10,
     trailer = f"{len(result.hits)} results, {legs} in {result.duration_ms:.0f} ms"
     if result.degraded:
         trailer += " (degraded: one arm)"
+    if result.included and result.included.extensions:
+        trailer += f", only {', '.join(result.included.extensions)}"
+    if result.excluded and result.excluded.extensions:
+        trailer += f", excluding {', '.join(result.excluded.extensions)}"
+    if result.suppressed:
+        # The same counterfactual the tool reports: an over-eager path filter hides the
+        # answer just as silently here.
+        trailer += f", {result.suppressed} suppressed by path filters"
     if result.last_sync_at:
         trailer += f", last synced {result.last_sync_at}"
     print(trailer, file=sys.stderr)
@@ -248,11 +256,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--codebase", help="absolute path or folder name; default: cwd")
     p_search.add_argument("--subtree", default="",
                           help="restrict to a subtree, e.g. packages/core/")
-    p_search.add_argument("--include", action="append", default=[], metavar="EXT",
-                          help="restrict to a file extension (repeatable), e.g. .go")
+    p_search.add_argument("--include", action="append", default=[], metavar="PATTERN",
+                          help="keep only matching files (repeatable): '.go' is an "
+                               "extension, anything else matches anywhere in the path")
     p_search.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
-                          help="keep files out (repeatable): '.md' is an extension, "
-                               "anything else matches anywhere in the path, e.g. _test.go")
+                          help="keep files out (repeatable), same grammar as --include")
     p_search.add_argument("--limit", type=int, default=10)
     p_search.add_argument("--compact", action="store_true",
                           help="locations plus one line of context, for a tight budget")

@@ -563,6 +563,40 @@ async def test_an_exclusion_statement_gets_its_own_plan_assertion(tmp_path):
     assert len(store.explained) == 2
 
 
+async def test_a_path_exclusion_reports_what_it_suppressed(tmp_path):
+    """Silence would be the worse failure: an over-eager exclusion hides the right
+    answer and nothing tells the caller it happened."""
+    from cbcodesearch.server import format_search_result
+
+    store = FakeStore(
+        rows=[{"id": f"c::{n}", "score": 0.03 - n / 1000} for n in range(4)],
+        documents={"c::0": chunk_document(0, "a_test.go"),
+                   "c::1": chunk_document(1, "b.go"),
+                   "c::2": chunk_document(2, "c_test.go"),
+                   "c::3": chunk_document(3, "d.go")})
+    result, _ = await run(tmp_path, store=store, limit=4, exclude=["_test.go"])
+    assert result.suppressed == 2
+    text = format_search_result(result, filtered=True)
+    assert "2 hit(s) suppressed" in text
+    assert '"_test.go"' in text
+    assert "Drop it if the answer is missing" in text
+
+
+async def test_the_suppression_count_is_the_window_the_caller_would_have_seen(tmp_path):
+    """Not everything the filter dropped. A path exclusion runs over a fetch inflated
+    five-fold, so most of what it drops was never going to be displayed; reporting that
+    larger number would be true and misleading."""
+    store = FakeStore(
+        rows=[{"id": f"c::{n}", "score": 0.03 - n / 1000} for n in range(20)],
+        documents={f"c::{n}": chunk_document(n, f"t{n}_test.go" if n else "keep.go")
+                   for n in range(20)})
+    result, _ = await run(tmp_path, store=store, limit=2, exclude=["_test.go"])
+    # 19 of the 20 fused rows are excluded, but only 2 were ever going to be shown.
+    assert result.suppressed == 1
+    assert [hit.relative_path for hit in result.hits] == ["keep.go"]
+
+
+
 async def test_an_include_path_pattern_keeps_only_matching_hits(tmp_path):
     """The include side gained path patterns with the shared grammar, and they cannot be
     pushed down (19x, s70b), so they run client-side over the same inflated fetch."""
@@ -584,6 +618,35 @@ async def test_an_include_path_pattern_widens_the_fusion_too(tmp_path):
 async def test_an_include_extension_is_pushed_into_sql(tmp_path):
     _, store = await run(tmp_path, include=[".go"])
     assert "fileExtension IN ['.go']" in store.executed
+
+
+async def test_an_include_pattern_reports_what_it_suppressed(tmp_path):
+    store = FakeStore(
+        rows=[{"id": f"c::{n}", "score": 0.03} for n in range(4)],
+        documents={f"c::{n}": chunk_document(n, f"cmd/f{n}.go") for n in range(4)})
+    result, _ = await run(tmp_path, store=store, limit=4, include=["storage/"])
+    assert result.hits == []
+    assert result.suppressed == 4
+    assert result.included is not None and result.included.paths == ("storage/",)
+
+async def test_an_extension_exclusion_reports_scope_not_suppression(tmp_path):
+    """It is applied inside the scan, so the ranked list is full, drawn from a narrower
+    corpus. Nothing was hidden, and calling it suppression would be a lie."""
+    from cbcodesearch.server import format_search_result
+
+    result, _ = await run(tmp_path, exclude=[".md"])
+    assert result.suppressed == 0
+    text = format_search_result(result, filtered=True)
+    assert "excluding .md" in text
+    assert "suppressed" not in text
+
+
+async def test_no_exclusion_adds_no_noise_to_the_header(tmp_path):
+    from cbcodesearch.server import format_search_result
+
+    result, _ = await run(tmp_path)
+    text = format_search_result(result)
+    assert "excluding" not in text and "suppressed" not in text
 
 
 async def test_excluding_everything_says_so_rather_than_returning_nothing_silently(tmp_path):

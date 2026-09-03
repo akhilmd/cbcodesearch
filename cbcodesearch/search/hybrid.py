@@ -221,6 +221,18 @@ class SearchResult:
     #: When this collection was last synced, so a caller can tell that the file it just
     #: wrote is not in these results yet (§8.7). Empty until Phase 6 writes `__sync__`.
     last_sync_at: str = ""
+    #: What the caller asked to keep out, so the reply can say so. The two halves are
+    #: reported differently because they differ: an extension exclusion narrows the corpus
+    #: the scan considers and hides nothing from a ranked list, while a path exclusion
+    #: drops hits that would otherwise have been shown.
+    included: FileFilter | None = None
+    excluded: FileFilter | None = None
+    #: How many results the caller would otherwise have seen were dropped by a path
+    #: exclusion. Counted over the *displayed* window, not the inflated fetch: "20 of the
+    #: 55 we fused" is true and useless, because only `limit` were ever going to be shown.
+    #: Silence would be the worse failure: an over-eager exclusion hides the right answer
+    #: and nothing tells anyone it happened.
+    suppressed: int = 0
 
     @property
     def degraded(self) -> bool:
@@ -451,13 +463,16 @@ async def search(query: str, *, root: str | Path, settings: Settings,
         # scorer and lands on the same scale as a fused result.
         scored = local_rrf([[row["id"] for row in rows]], (weight,))[:fetch]
 
-    hits = await _hydrate(store, collection, scored, limit=limit, compact=compact,
-                          include=inclusions, exclude=exclusions)
+    hits, suppressed = await _hydrate(store, collection, scored, limit=limit,
+                                      compact=compact, include=inclusions,
+                                      exclude=exclusions)
     return SearchResult(
         query=query, codebase_path=str(resolved), collection=collection, hits=hits,
         arms=arms, fusion=settings.fusion if len(arms) == 2 else arms[0],
         duration_ms=(time.monotonic() - started) * 1000,
-        last_sync_at=await _last_sync_at(store, collection))
+        last_sync_at=await _last_sync_at(store, collection),
+        included=inclusions if inclusions else None,
+        excluded=exclusions if exclusions else None, suppressed=suppressed)
 
 
 async def _client_fusion(store: CouchbaseStore, manager: IndexManager, keyspace: str,
@@ -521,16 +536,25 @@ async def _query_vectors(query: str, store: CouchbaseStore, collection: str,
 async def _hydrate(store: CouchbaseStore, collection: str,
                    scored: list[tuple[str, float]], *, limit: int,
                    compact: bool, include: FileFilter | None = None,
-                   exclude: FileFilter | None = None) -> list[SearchHit]:
-    """Fetch the fused ids over KV and shape them (P9).
+                   exclude: FileFilter | None = None) -> tuple[list[SearchHit], int]:
+    """Fetch the fused ids over KV and shape them (P9), with what was suppressed.
 
     A missing id is not an error: a document deleted between the scan and this read is
-    what the overfetch is for.
+    exactly what the overfetch is for.
+
+    The suppression count is deliberately *not* "everything the filter dropped". A path
+    exclusion runs over a fetch inflated five-fold, so most of what it drops was never
+    going to be displayed. The honest number is how many of the first `limit` existing
+    documents (the ones the caller would have been shown) the filter removed.
     """
     if not scored:
-        return []
+        return [], 0
     documents = await store.get_many(collection, [identifier for identifier, _ in scored])
     hits: list[SearchHit] = []
+    suppressed = 0
+    #: Positions in the unfiltered ranking that a caller would have seen, filled by kept
+    #: and dropped documents alike, which is what makes the count a counterfactual.
+    would_have_seen = 0
     for identifier, score in scored:
         document = documents.get(identifier)
         if document is None:
@@ -538,7 +562,11 @@ async def _hydrate(store: CouchbaseStore, collection: str,
         relative_path = document["relativePath"]
         if ((include is not None and include.paths and not include.matches(relative_path))
                 or (exclude is not None and exclude.matches(relative_path))):
+            if would_have_seen < limit:
+                suppressed += 1
+                would_have_seen += 1
             continue
+        would_have_seen += 1
         hits.append(SearchHit(
             rank=0, score=score,
             relative_path=document["relativePath"],
@@ -548,7 +576,8 @@ async def _hydrate(store: CouchbaseStore, collection: str,
             snippet=snippet_of(document.get("content", ""), compact=compact),
             chunk_id=identifier))
     collapsed = collapse_overlaps(hits)[:limit]
-    return [replace(hit, rank=position) for position, hit in enumerate(collapsed, start=1)]
+    return ([replace(hit, rank=position)
+             for position, hit in enumerate(collapsed, start=1)], suppressed)
 
 
 async def _last_sync_at(store: CouchbaseStore, collection: str) -> str:
