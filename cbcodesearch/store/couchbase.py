@@ -70,6 +70,14 @@ SCAN_BACKOFF_CAP_SECONDS = 0.5
 _TRACKED = object()
 
 
+#: A whole-collection scan is ~60 ms fixed plus ~0.15 ms/key (findings 0.9b), so 15k keys
+#: is a few seconds. Two minutes is far past any healthy scan and well short of the lease
+#: TTL, which is what decides whether a wedged run looks dead to everyone else.
+SCAN_TIMEOUT_SECONDS = 120.0
+#: How much longer than the server's own deadline to wait before giving the loop back.
+SCAN_TIMEOUT_GRACE = 15.0
+
+
 def _scan_backoff(attempt: int) -> float:
     """Full-jitter backoff, the same shape the statistics CAS loop uses."""
     ceiling = min(SCAN_BACKOFF_CAP_SECONDS, SCAN_BACKOFF_BASE_SECONDS * 2 ** attempt)
@@ -918,6 +926,8 @@ class CouchbaseStore:
         plus ~0.15 ms/key. Fine per changed file; a sync touching hundreds of files should
         scan the whole collection once instead.
         """
+        from datetime import timedelta
+
         from couchbase.exceptions import UnsuccessfulOperationException
         from couchbase.kv_range_scan import PrefixScan
         from couchbase.options import ScanOptions
@@ -925,13 +935,13 @@ class CouchbaseStore:
         collection = await self.collection(collection_name)
         state = self.mutation_state(collection_name) if consistent_with is _TRACKED \
             else consistent_with
-        options = (ScanOptions(ids_only=True) if state is None
-                   else ScanOptions(ids_only=True, consistent_with=state))
+        limit = timedelta(seconds=SCAN_TIMEOUT_SECONDS)
+        options = (ScanOptions(ids_only=True, timeout=limit) if state is None
+                   else ScanOptions(ids_only=True, timeout=limit, consistent_with=state))
 
         for attempt in range(SCAN_START_ATTEMPTS):
             try:
-                scan = collection.scan(PrefixScan(prefix), options)
-                return [result.id async for result in scan]
+                return await self._scan_ids(collection.scan(PrefixScan(prefix), options))
             except UnsuccessfulOperationException as exc:
                 # "Unable to start scan operation": the collection exists but the KV nodes
                 # have not caught up with the manifest that created it. Every first index
@@ -946,6 +956,41 @@ class CouchbaseStore:
             except Exception as exc:
                 raise await self.translate_timeout(collection_name, exc) from exc
         raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _scan_ids(self, scan) -> list[str]:
+        """Start the scan off the event loop, because the SDK starts it *on* it.
+
+        `async for` over a scan calls `__aiter__`, and the async SDK's `__aiter__` is not
+        async: it calls `_submit_scan`, which calls straight into the C++ core and blocks
+        the calling thread on a `std::future` until the range-scan orchestrator answers
+        (`acouchbase/kv_range_scan.py`; rows after that are fetched in an executor, so only
+        the submit is on the loop). The calling thread is the event loop, so a scan that
+        does not come back quickly stops *everything*: lease heartbeats, the sync timer,
+        and every tool call the server is serving.
+
+        Seen live, and only visible in a stack sample: a server sat at 0.3% CPU with its
+        heartbeat 444 s stale, `status` hanging, five queued codebases never starting, all
+        of it inside one `handle_range_scan_op`. The lease then decayed until the *live*
+        holder was reported as likely dead.
+
+        `to_thread` moves the blocking submit off the loop. The timeout in `ScanOptions` is
+        what ends it; `wait_for` is the backstop for a core that ignores its own deadline,
+        and gives the loop back even though the orphaned thread has to finish on its own.
+
+        The rows are then pulled with `__anext__` rather than `async for`, because `async
+        for` would call `__aiter__` a second time and submit again. Today's SDK makes that
+        a no-op through a `started_streaming` flag, which is a thin thing to rest a frozen
+        server on.
+        """
+        iterator = await asyncio.wait_for(
+            asyncio.to_thread(scan.__aiter__),
+            timeout=SCAN_TIMEOUT_SECONDS + SCAN_TIMEOUT_GRACE)
+        ids: list[str] = []
+        while True:
+            try:
+                ids.append((await iterator.__anext__()).id)
+            except StopAsyncIteration:
+                return ids
 
     async def scan_file_chunk_keys(self, collection_name: str, relative_path: str, *,
                                    consistent_with: Any = _TRACKED) -> list[str]:

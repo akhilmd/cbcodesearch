@@ -393,3 +393,82 @@ async def test_dropping_a_collection_forgets_what_we_wrote_to_it(store, temp_col
 
     await store.drop_collection(temp_collection_name)
     assert store.mutation_state(temp_collection_name) is None
+
+
+# -- the scan must not be started on the event loop -----------------------------------------
+
+
+class _BlockingScan:
+    """A scan whose `__aiter__` blocks the thread that calls it, as the SDK's really does.
+
+    `acouchbase`'s `AsyncRangeScanRequest.__aiter__` is a plain method that calls into the
+    C++ core and waits on a future. Rows come back through an executor afterwards, so this
+    models the one part that is synchronous.
+    """
+
+    def __init__(self, ids, block_seconds: float) -> None:
+        self.ids, self.block_seconds = ids, block_seconds
+        self.aiter_thread = None
+
+    def __aiter__(self):
+        import threading
+        self.aiter_thread = threading.current_thread()
+        time.sleep(self.block_seconds)
+        return self
+
+    async def __anext__(self):
+        if not self.ids:
+            raise StopAsyncIteration
+        return type("Row", (), {"id": self.ids.pop(0)})()
+
+
+class _ScanningCollection:
+    def __init__(self, scan_result) -> None:
+        self.scan_result = scan_result
+
+    def scan(self, scan_type, options):
+        return self.scan_result
+
+
+async def test_a_slow_scan_does_not_stop_the_rest_of_the_server(monkeypatch):
+    """The live failure: a scan that did not come back froze the whole process. The submit
+    is synchronous and ran on the event loop, so the lease heartbeat stopped, `status`
+    stopped answering, and five queued codebases never started, while the server sat at
+    0.3% CPU. A status report then called its own live holder likely dead.
+
+    The assertion is not "the scan is fast" but "the loop kept running", which is the
+    property that was actually lost.
+    """
+    import threading
+
+    from cbcodesearch.config import load_settings
+    from cbcodesearch.store.couchbase import CouchbaseStore
+
+    scan = _BlockingScan(ids=["chunk::a", "chunk::b"], block_seconds=0.3)
+    store = CouchbaseStore(load_settings(env_file=None))
+
+    async def collection(_name):
+        return _ScanningCollection(scan)
+
+    monkeypatch.setattr(store, "collection", collection)
+    monkeypatch.setattr(store, "mutation_state", lambda _name: None)
+
+    ticks = 0
+
+    async def heartbeat():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    beating = asyncio.ensure_future(heartbeat())
+    try:
+        keys = await store.scan_keys("code_x", "chunk::")
+    finally:
+        beating.cancel()
+
+    assert keys == ["chunk::a", "chunk::b"]
+    # The loop kept turning while the submit blocked: ~30 ticks in 0.3s, and zero is what
+    # a blocked loop produces.
+    assert ticks >= 5, f"the event loop was blocked for the whole scan ({ticks} ticks)"
+    assert scan.aiter_thread != threading.main_thread()
