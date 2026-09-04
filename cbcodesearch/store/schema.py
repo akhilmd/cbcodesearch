@@ -359,6 +359,11 @@ class SyncState:
     #: cluster (neither `system:indexes` nor the index service records a build time), so
     #: the pass that builds them is the only thing that can record it.
     indexes_built_at: str = ""
+    #: When a pass last *saw* every index online, whether or not it built them. Separate
+    #: from `indexes_built_at`, which answers "how old are these vectors": this one answers
+    #: "do we still need to check", and it is what lets an idle sync skip the index service
+    #: without letting a collection whose build never ran sit unsearchable forever.
+    indexes_confirmed_at: str = ""
 
     def __post_init__(self) -> None:
         self.last_sync_at = self.last_sync_at or utc_now()
@@ -376,6 +381,7 @@ class SyncState:
             "churnSinceBuild": self.churn_since_build,
             "rebuildPending": self.rebuild_pending,
             "indexesBuiltAt": self.indexes_built_at,
+            "indexesConfirmedAt": self.indexes_confirmed_at,
         }
 
     @classmethod
@@ -392,6 +398,7 @@ class SyncState:
                                    or {"inserts": 0, "deletes": 0, "revectors": 0}),
             rebuild_pending=bool(document.get("rebuildPending", False)),
             indexes_built_at=document.get("indexesBuiltAt", ""),
+            indexes_confirmed_at=document.get("indexesConfirmedAt", ""),
         )
 
 

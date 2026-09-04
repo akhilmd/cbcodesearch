@@ -31,6 +31,7 @@ from cbcodesearch.pipeline.scheduler import (
     sync_all,
 )
 from cbcodesearch.pipeline.sync import SyncResult
+from cbcodesearch.store import keys as k
 from cbcodesearch.store.couchbase import NotIndexed, StoreError
 from cbcodesearch.store.lease import LeaseHeld
 from cbcodesearch.store.schema import Lease
@@ -751,6 +752,85 @@ async def test_a_collection_that_cannot_be_created_fails_the_run_not_the_caller(
     run = await coord.index(tmp_path)
 
     assert not run.background and "could not reach the bucket" in run.error
+
+
+# -- one first index at a time (§6) ------------------------------------------------------
+
+
+async def test_a_whole_workspace_indexes_one_codebase_at_a_time(tmp_path):
+    """Six roots arrive as one `index` call, and embedding is the binding constraint: run
+    them together against one Ollama and they merely queue inside it, so nothing is
+    searchable until the end and a server that exits strands six half-built indexes
+    instead of one. Measured live: six concurrent builds sat at 256 chunks each for
+    minutes. The CLI has always run them in order; this is the tool doing the same.
+    """
+    started: list[str] = []
+
+    async def one_at_a_time(path, config, *, rebuild=False, store=None, embedder=None,
+                            on_progress=None):
+        started.append(str(path))
+        await asyncio.sleep(0.02)
+        from cbcodesearch.pipeline.indexer import IndexResult
+        return IndexResult(codebase_path=str(path), collection="code_x", dimension=4,
+                           fingerprint="cfg:test", stored=1)
+
+    roots = [tmp_path / name for name in ("one", "two", "three")]
+    for root in roots:
+        root.mkdir()
+    coord = Coordinator(settings(), clients=_clients, sync=syncer(),
+                        index=one_at_a_time)
+
+    runs = [await coord.index(root) for root in roots]
+
+    assert all(run.background for run in runs)
+    assert [run.queued_behind for run in runs] == [0, 1, 2]
+
+    await asyncio.sleep(0.005)
+    # Only the first has begun; the other two are still on the queue.
+    assert len(started) == 1
+    assert len(coord.queued()) == 2
+
+    await asyncio.sleep(0.2)
+    assert [str(k.resolve_root(root)) for root in roots] == started
+
+
+async def test_asking_twice_before_its_turn_queues_it_once(tmp_path):
+    """A second `index` for a codebase already waiting is the same job, not a second one."""
+    coord = Coordinator(settings(), clients=_clients, sync=syncer(),
+                        index=indexer(delay=0.05))
+
+    first = await coord.index(tmp_path / "a")
+    (tmp_path / "a").mkdir()
+    again = await coord.index(tmp_path / "a")
+
+    assert first.background and again.joined
+    assert coord.queued().count(str(k.resolve_root(tmp_path / "a"))) <= 1
+
+
+async def test_a_failed_first_index_does_not_strand_the_queue_behind_it(tmp_path):
+    """The five codebases behind a broken one still deserve their turn, and `status` still
+    needs the failure: `_remember` keeps it, the queue keeps going."""
+    calls: list = []
+    boom = RuntimeError("ollama went away")
+
+    async def fail_first(path, config, *, rebuild=False, store=None, embedder=None,
+                         on_progress=None):
+        calls.append(str(path))
+        if len(calls) == 1:
+            raise boom
+        from cbcodesearch.pipeline.indexer import IndexResult
+        return IndexResult(codebase_path=str(path), collection="code_x", dimension=4,
+                           fingerprint="cfg:test", stored=1)
+
+    coord = Coordinator(settings(), clients=_clients, sync=syncer(), index=fail_first)
+
+    await coord.index(tmp_path / "bad")
+    await coord.index(tmp_path / "good")
+    await asyncio.sleep(0.2)
+
+    assert len(calls) == 2
+    assert "ollama went away" in (coord.last_run(tmp_path / "bad").error or "")
+    assert coord.last_run(tmp_path / "good").error == ""
 
 
 async def test_syncing_a_codebase_with_no_collection_reports_it_as_not_indexed(

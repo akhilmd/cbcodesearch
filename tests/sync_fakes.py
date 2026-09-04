@@ -273,9 +273,16 @@ class FakeIndexManager:
     async def ensure(self, *, dimension, timeout=None):
         FakeIndexManager.calls.append((self.collection, dimension))
 
+        states = dict(FakeIndexManager.states_value)
+
         class Outcome:
             built = ()
             duration_seconds = 0.0
+            #: The real `BuildOutcome` reports the states it saw, and a sync records that
+            #: an index is online so the next idle pass can skip this call. A fake that
+            #: omitted it made every pass look like the indexes had never been confirmed.
+            online = all(states.get(name) == "online"
+                         for name in ("ix_dense", "ix_sparse"))
         return Outcome()
 
     async def rebuild(self, *, dimension, timeout=None):

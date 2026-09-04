@@ -11,6 +11,7 @@ generator fixture tears down in a different one.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from contextlib import asynccontextmanager
@@ -518,3 +519,159 @@ def test_build_server_works_without_any_configuration():
     """No Couchbase, no Ollama, no env: constructing the server must still succeed, or
     `doctor` could never run against a broken stack."""
     assert build_server().name == "cbcodesearch"
+
+
+async def test_live_cold_start_indexes_a_new_codebase_and_searches_it(tmp_path):
+    """The path every user takes first, and the one nothing else covers: an empty cluster,
+    a codebase that has never been indexed, `index`, then `search`.
+
+    Written after two consecutive first-index failures shipped past a green suite. Both
+    lived in the seam between the real store and the real lease, and every unit test in
+    the tree stood a fake in exactly that gap: one whose docstring asserted that a sync
+    only ever runs on an already-indexed codebase, which is the assumption `index` breaks
+    on purpose. A cold start is cheap to assert and impossible to fake.
+    """
+    import pytest
+
+    env_file = REPO / ".env.local"
+    if not env_file.is_file():
+        pytest.skip("no .env.local")
+
+    from cbcodesearch.config import load_settings
+    from cbcodesearch.store import keys as k
+    from cbcodesearch.store.couchbase import CouchbaseStore
+
+    settings = load_settings(env_file=str(env_file))
+    store = CouchbaseStore(settings)
+    try:
+        await store.open()
+    except Exception as exc:  # noqa: BLE001 - no cluster (or no bucket) is a skip
+        pytest.skip(f"cluster not usable: {type(exc).__name__}")
+
+    corpus = tmp_path / "coldstart"
+    corpus.mkdir()
+    (corpus / "store.go").write_text(
+        "package store\n\n"
+        "// Append writes a record to the log-structured store and returns its offset.\n"
+        "func Append(record []byte) (int64, error) {\n\treturn 0, nil\n}\n")
+    (corpus / "compact.go").write_text(
+        "package store\n\n"
+        "// Compact reclaims space by dropping tombstoned records.\n"
+        "func Compact(threshold float64) error {\n\treturn nil\n}\n")
+    collection = k.collection_name(k.resolve_root(corpus))
+
+    try:
+        errlog_path = tmp_path / "stderr.log"
+        with errlog_path.open("w+") as errlog:
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=["-m", "cbcodesearch", "--env-file", str(env_file), "serve"],
+                cwd=str(REPO),
+                env=dict(os.environ),
+            )
+            async with (
+                stdio_client(params, errlog=errlog) as (read, write),
+                ClientSession(read, write) as client,
+            ):
+                await client.initialize()
+
+                started = await client.call_tool("index", {"codebase": str(corpus)})
+                text = started.content[0].text
+                assert started.is_error is not True, text
+                assert "background" in text or "queued" in text, text
+
+                # A first index returns immediately by design, so the assertion is on
+                # `status` converging, not on the call that started it.
+                deadline = asyncio.get_running_loop().time() + 300
+                while asyncio.get_running_loop().time() < deadline:
+                    report = await client.call_tool("status", {"codebase": str(corpus)})
+                    text = report.content[0].text
+                    if "searchable   yes" in text:
+                        break
+                    assert "FAILED" not in text, text
+                    await asyncio.sleep(2)
+                else:  # pragma: no cover - a stack this slow is a failure worth seeing
+                    raise AssertionError(f"never became searchable:\n{text}")
+
+                found = await client.call_tool("search", {
+                    "query": "reclaim space tombstone compaction",
+                    "codebase": str(corpus),
+                    "limit": 3,
+                })
+                text = found.content[0].text
+                assert found.is_error is not True, text
+                assert "compact.go" in text, text
+    finally:
+        try:
+            await store.drop_collection(collection)
+        finally:
+            await store.close()
+
+
+# -- how `index` chooses between syncing and building --------------------------------------
+
+
+class _DecidingStore:
+    """Answers `is_indexed`, and records that nothing else was needed to decide."""
+
+    def __init__(self, indexed: bool) -> None:
+        self.indexed = indexed
+        self.asked: list[str] = []
+
+    async def is_indexed(self, collection: str) -> bool:
+        self.asked.append(collection)
+        return self.indexed
+
+
+class _DecidingRuntime:
+    def __init__(self, store, coordinator) -> None:
+        self.store, self.coordinator = store, coordinator
+        self.roots = type("R", (), {"remember": lambda self, target: None})()
+
+    async def clients(self):
+        return self.store, object()
+
+
+class _RecordingCoordinator:
+    def __init__(self) -> None:
+        self.indexed: list[str] = []
+        self.synced: list[str] = []
+
+    async def index(self, target, **kwargs):
+        from cbcodesearch.pipeline.scheduler import Run
+        self.indexed.append(str(target))
+        return Run(path=str(target), background=True)
+
+    async def sync(self, target, **kwargs):
+        from cbcodesearch.pipeline.scheduler import Run
+        self.synced.append(str(target))
+        return Run(path=str(target))
+
+    def in_flight(self, path):
+        return None
+
+
+async def test_index_asks_whether_a_codebase_is_indexed_rather_than_guessing(tmp_path):
+    """Two first-index failures came from deciding this by catching an exception thrown
+    three layers down: whichever layer noticed the missing collection first decided the
+    branch, and a new failure mode in between silently took the wrong one. A predicate has
+    one answer."""
+    from cbcodesearch.server import _index_one
+
+    store, coordinator = _DecidingStore(indexed=False), _RecordingCoordinator()
+    run = await _index_one(_DecidingRuntime(store, coordinator), tmp_path, rehash=False)
+
+    assert coordinator.indexed == [str(tmp_path)]
+    assert coordinator.synced == []  # never speculatively synced to find out
+    assert run.background
+
+
+async def test_index_syncs_a_codebase_that_is_already_indexed(tmp_path):
+    """The other branch, from the same one answer."""
+    from cbcodesearch.server import _index_one
+
+    store, coordinator = _DecidingStore(indexed=True), _RecordingCoordinator()
+    await _index_one(_DecidingRuntime(store, coordinator), tmp_path, rehash=False)
+
+    assert coordinator.synced == [str(tmp_path)]
+    assert coordinator.indexed == []

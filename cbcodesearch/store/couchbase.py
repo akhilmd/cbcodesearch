@@ -454,6 +454,20 @@ class CouchbaseStore:
             return recorded
         return mine
 
+    async def is_indexed(self, collection_name: str) -> bool:
+        """Whether this codebase has an index to sync, asked rather than inferred.
+
+        The caller that has to choose between syncing an index and building a first one
+        used to choose by catching `NotIndexed`, which made the answer depend on which
+        layer noticed the absence first: the meta gate, or the sync lease that reaches
+        the collection before it. A question with a boolean answer cannot drift that way.
+        The exception paths remain, as the backstop for a collection dropped between this
+        answer and the work that trusts it.
+        """
+        if not await self.collection_exists(collection_name):
+            return False
+        return await self.read_meta(collection_name) is not None
+
     async def require_compatible_meta(self, collection_name: str, codebase_path: str,
                                       dimension: int | None = None) -> Meta:
         """The search path's gate: read `__meta__` and refuse if it disagrees (P4).

@@ -224,3 +224,104 @@ def test_the_header_when_everything_is_ready_says_all_searchable():
 def test_the_header_when_nothing_is_ready_says_none_searchable():
     text = render_all([status(states={})], roots=())
     assert "none searchable yet" in text.splitlines()[0]
+
+
+# -- what a report has to say about a run in flight ----------------------------------------
+
+
+def test_a_stage_that_stopped_counting_chunks_does_not_report_a_zero_denominator():
+    """Seen live: "2910/0 chunks embedded". The count is real and the total is not, and a
+    fraction over zero reads as a broken report rather than as progress."""
+    line = status(states={}, lease=Lease(holder="h", host="mac", pid=9,
+                                         stage="building indexes",
+                                         embedded=2910, chunks_seen=0)).one_line()
+
+    assert "2910 chunks embedded" in line
+    assert "/0" not in line
+
+
+def test_a_run_in_flight_says_how_long_is_left():
+    """Six identical "indexing" lines with no ETA is what made the first real build
+    unwatchable: the only honest question, how long, had no answer anywhere."""
+    line = status(states={}, lease=Lease(holder="h", host="mac", pid=9, stage="indexing",
+                                         started_at=ago(60), heartbeat_at=ago(1),
+                                         files_done=20, files_total=200)).one_line()
+
+    assert "left" in line  # 20 files in 60s, 180 to go: minutes, not seconds
+    assert "~9m left" in line
+
+
+def test_no_eta_before_the_average_means_anything():
+    """Four files in is not a rate, and a wrong ETA is worse than none."""
+    line = status(states={}, lease=Lease(holder="h", host="mac", pid=9, stage="indexing",
+                                         started_at=ago(60), files_done=3,
+                                         files_total=200)).one_line()
+
+    assert "left" not in line
+
+
+def test_this_server_is_named_as_this_server():
+    """Work migrates between the servers of several open windows, and a bare pid made a
+    hand-off look like a restart: an agent concluded the process had died and re-issued
+    the whole index."""
+    import os
+
+    mine = status(states={}, lease=Lease(holder="h", host="mac", pid=os.getpid(),
+                                         stage="indexing")).one_line()
+    theirs = status(states={}, lease=Lease(holder="h", host="mac", pid=os.getpid() + 1,
+                                           stage="indexing")).one_line()
+
+    assert "in this server" in mine
+    assert "pid" not in mine
+    assert f"on mac (pid {os.getpid() + 1})" in theirs
+
+
+# -- a run that stopped halfway is a job, not a property of the codebase --------------------
+
+
+def test_a_codebase_left_without_indexes_is_told_how_to_finish():
+    """The live case: documents all loaded, the run killed before BUILD INDEX, no lease.
+    Reported as "not searchable (ix_dense: absent)", which reads as a fact about the
+    codebase rather than as a job that stops being unfinished the moment someone asks."""
+    line = status(states={}, chunks=3012, files=219).one_line()
+
+    assert "interrupted before its indexes were built" in line
+    assert "index /repo" in line
+    assert "resumes" in line
+
+
+def test_a_codebase_someone_is_working_on_is_not_called_unfinished():
+    """A lease means a run is happening; "interrupted" would be a lie and would send an
+    agent to start a second one."""
+    line = status(states={}, chunks=3012, files=219,
+                  lease=Lease(holder="h", host="mac", pid=9, stage="indexing")).one_line()
+
+    assert "interrupted" not in line
+
+
+def test_an_empty_collection_is_not_unfinished():
+    """Nothing loaded is a codebase whose index has not started, not one that stopped."""
+    assert not status(states={}, chunks=0, files=0).unfinished
+
+
+# -- the queue is process-local, so the listing has to be told about it ---------------------
+
+
+def test_the_listing_names_what_is_indexing_now_and_what_waits():
+    """A queued codebase has written nothing: no collection, no lease, nothing the cluster
+    could report. Without the coordinator's own view, six queued roots look exactly like
+    six roots nobody asked for."""
+    text = render_all([], roots=("/a", "/b", "/c"), queued=("/b", "/c"), indexing_now="/a")
+
+    assert "/a - indexing now" in text
+    assert "/b - queued, 1 ahead of it" in text
+    assert "/c - queued, 2 ahead of it" in text
+    assert "one at a time" in text
+
+
+def test_an_unqueued_root_still_gets_the_call_to_action():
+    """Nothing in flight: the old wording, which is the right one."""
+    text = render_all([], roots=("/a",))
+
+    assert "call index" in text
+    assert "queued" not in text

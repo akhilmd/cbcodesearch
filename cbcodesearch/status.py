@@ -23,6 +23,7 @@ first index that died is otherwise indistinguishable from one still working.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -71,6 +72,21 @@ class CodebaseStatus:
         return bool(self.states) and not self.searchable
 
     @property
+    def unfinished(self) -> bool:
+        """Documents loaded, no vector index, and nobody working on it.
+
+        The state a killed run leaves behind, and the one `status` used to describe as a
+        plain fact: "not searchable (ix_dense: absent)", which reads as a property of the
+        codebase rather than as a job that stopped halfway and can be resumed for free.
+        """
+        return bool(self.chunks) and not self.searchable and self.lease is None
+
+    def remedy(self) -> str:
+        """What to do about `unfinished`, in the words of the command that does it."""
+        return (f"interrupted before its indexes were built. The documents are loaded, so "
+                f"`index {self.codebase_path}` resumes from there rather than re-embedding")
+
+    @property
     def documents(self) -> int:
         """What the *indexes* count through: every document in the collection, not only
         the chunks (manifests and the three system documents are indexed too)."""
@@ -110,6 +126,8 @@ class CodebaseStatus:
             lines.append(f"  IN PROGRESS  {_live(self.lease)}")
         if self.error:
             lines.append(f"  FAILED       {self.error}")
+        if self.unfinished:
+            lines.append(f"  UNFINISHED   {self.remedy()}")
         return "\n".join(lines)
 
     def one_line(self) -> str:
@@ -120,6 +138,8 @@ class CodebaseStatus:
             state = f"FAILED: {self.error}"
         elif self.searchable:
             state = "searchable"
+        elif self.unfinished:
+            state = f"not searchable, {self.remedy()}"
         else:
             state = f"not searchable ({self.index_line()})"
         return (f"{self.codebase_path}: {self.chunks} chunks, {self.files} files, "
@@ -136,6 +156,31 @@ def _seconds_since(timestamp: str) -> float | None:
     return (datetime.now(UTC) - when).total_seconds()
 
 
+def _eta(lease: Lease) -> str:
+    """How long the holder still has, or "" when nothing honest can be said.
+
+    The same rule `IndexProgress.eta_seconds` uses, computed from the lease instead: files
+    remaining at the average rate so far, and only once enough files are done for that
+    average to mean anything. A status report with no ETA sends a caller back to poll
+    blindly, which is what six identical "indexing" lines cost the last time.
+    """
+    elapsed = _seconds_since(lease.started_at)
+    if elapsed is None or elapsed <= 0:
+        return ""
+    if lease.files_done < 5 or lease.files_done >= lease.files_total:
+        return ""
+    remaining = (elapsed / lease.files_done) * (lease.files_total - lease.files_done)
+    return _duration(remaining)
+
+
+def _duration(seconds: float) -> str:
+    if seconds < 90:
+        return f"{seconds:.0f}s"
+    if seconds < 5400:
+        return f"{seconds / 60:.0f}m"
+    return f"{seconds / 3600:.1f}h"
+
+
 def _live(lease: Lease) -> str:
     """A run in flight, described by whatever it has actually published, or, when the
     heartbeat has gone quiet, described as what it is: a holder that most likely died
@@ -146,14 +191,26 @@ def _live(lease: Lease) -> str:
     file, files-done can sit still for minutes while chunks climb steadily.
     """
     parts = [lease.stage or "starting"]
-    if lease.embedded or lease.chunks_seen:
+    if lease.chunks_seen:
         parts.append(f"{lease.embedded}/{lease.chunks_seen} chunks embedded")
+    elif lease.embedded:
+        # A stage that has stopped counting chunks still knows how many it embedded, and
+        # "2910/0" reads as a broken denominator rather than as progress.
+        parts.append(f"{lease.embedded} chunks embedded")
     if lease.files_total:
         parts.append(f"{lease.files_done}/{lease.files_total} files")
     elif lease.files_done:
         parts.append(f"{lease.files_done} files")
-    where = f" on {lease.host}" if lease.host else ""
-    report = f"{', '.join(parts)}{where} (pid {lease.pid})"
+    eta = _eta(lease)
+    if eta:
+        parts.append(f"~{eta} left")
+    if lease.pid == os.getpid():
+        # Work migrates between the servers of several open editor windows, so a pid with
+        # no owner named makes a hand-off look like a restart (§6.2).
+        report = f"{', '.join(parts)} in this server"
+    else:
+        where = f" on {lease.host}" if lease.host else ""
+        report = f"{', '.join(parts)}{where} (pid {lease.pid})"
 
     age = _seconds_since(lease.heartbeat_at)
     if age is not None and age > STALE_LEASE_SECONDS:
@@ -208,12 +265,18 @@ async def all_statuses(store: CouchbaseStore, *,
             for meta in await indexed_codebases(store)]
 
 
-def render_all(statuses: list[CodebaseStatus], *, roots: tuple = ()) -> str:
+def render_all(statuses: list[CodebaseStatus], *, roots: tuple = (),
+               queued: tuple = (), indexing_now: str = "") -> str:
     """The no-codebase listing, plus the roots that are *not* indexed.
 
     Naming the un-indexed roots is the difference between an agent that knows what to do
     next and one that concludes the code does not exist: in a multi-root workspace the
     useful answer is usually "that repo has not been indexed yet".
+
+    `queued` and `indexing_now` come from the server's own coordinator rather than from the
+    cluster, because a codebase waiting its turn has written nothing yet: no collection, no
+    lease, nothing a second server could read. Without them a queue of six looks exactly
+    like six codebases nobody has asked for.
     """
     lines = []
     if statuses:
@@ -237,7 +300,19 @@ def render_all(statuses: list[CodebaseStatus], *, roots: tuple = ()) -> str:
     missing = [str(root) for root in roots if str(root) not in indexed]
     if missing:
         lines.append("")
-        lines.append("On this server's sync list but NOT indexed: call index "
-                     "with the path to make it searchable:")
-        lines += [f"  {path}" for path in missing]
+        waiting = {path: position for position, path in enumerate(queued)}
+        if indexing_now in missing or waiting:
+            lines.append("Not searchable yet; this server is working through them one at "
+                         "a time, so each becomes searchable as it finishes:")
+        else:
+            lines.append("On this server's sync list but NOT indexed: call index "
+                         "with the path to make it searchable:")
+        for path in missing:
+            if path == indexing_now:
+                lines.append(f"  {path} - indexing now")
+            elif path in waiting:
+                ahead = waiting[path] + (1 if indexing_now else 0)
+                lines.append(f"  {path} - queued, {ahead} ahead of it")
+            else:
+                lines.append(f"  {path}")
     return "\n".join(lines)

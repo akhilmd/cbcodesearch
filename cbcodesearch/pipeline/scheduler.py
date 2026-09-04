@@ -150,6 +150,9 @@ class Run:
     progress: IndexProgress | None = None
     #: The work continues after this call returned (a background index).
     background: bool = False
+    #: How many codebases this one waits for. First indexes run one at a time (§6), so a
+    #: caller that asked for six needs to know five of them have not started.
+    queued_behind: int = 0
     #: The run itself failed. Kept as text, because the caller is a tool result.
     error: str = ""
     duration_seconds: float = 0.0
@@ -167,6 +170,10 @@ class Run:
             where = f"{self.holder.host} (pid {self.holder.pid})"
             return (f"{self.path}: a run is already in progress on {where}; "
                     f"{self.holder.stage}, {_fraction(self.holder)}")
+        if self.queued_behind:
+            return (f"{self.path}: queued for indexing, {self.queued_behind} ahead of it. "
+                    f"One codebase is embedded at a time, so each becomes searchable as it "
+                    f"finishes rather than all of them at the end")
         stage = self.progress.stage if self.progress else "starting"
         done = _fraction(self.progress) if self.progress else ""
         verb = "indexing started in the background" if self.background \
@@ -178,6 +185,15 @@ def _fraction(progress) -> str:
     total = getattr(progress, "files_total", 0)
     done = getattr(progress, "files_done", 0)
     return f"{done}/{total} files" if total else f"{done} files"
+
+
+@dataclass
+class _Job:
+    """A first index waiting its turn: what to run, and who to tell while it runs."""
+
+    path: str
+    work: Any
+    on_progress: Callable[[IndexProgress], None] | None = None
 
 
 class Coordinator:
@@ -199,6 +215,14 @@ class Coordinator:
         self._index = index
         self._running: dict[str, asyncio.Task] = {}
         self._progress: dict[str, IndexProgress] = {}
+        #: First indexes waiting their turn, oldest first, and the one being run. A whole
+        #: workspace arrives as one `index` call, and running six at once against one
+        #: Ollama only makes them queue inside it: the same total wait, but nothing
+        #: searchable until the end, and six half-built indexes to strand if the server
+        #: exits (§6, the reason the CLI has always done these in order).
+        self._pending: list[_Job] = []
+        self._active: str = ""
+        self._worker: asyncio.Task | None = None
         #: How a *background* run reports what became of it. A first index returns to its
         #: caller long before it finishes, so the outcome, above all a failure, has
         #: nowhere else to go; `status` reads this.
@@ -209,6 +233,14 @@ class Coordinator:
 
     def last_run(self, path: str | Path) -> Run | None:
         return self._last.get(str(k.resolve_root(path)))
+
+    def queued(self) -> tuple[str, ...]:
+        """Codebases waiting for a first index, in the order they will run."""
+        return tuple(job.path for job in self._pending)
+
+    def indexing_now(self) -> str:
+        """The codebase this server is embedding, if any. One at a time by construction."""
+        return self._active
 
     def recent_runs(self) -> tuple[Run, ...]:
         """Every finished run this process remembers, one per codebase (the latest)."""
@@ -283,9 +315,36 @@ class Coordinator:
             return await self._index(resolved, self.settings, rebuild=rebuild,
                                      store=store, embedder=embedder, on_progress=report)
 
-        self._start(resolved, work=work, stage="indexing", on_progress=on_progress)
-        return Run(path=resolved, background=True, progress=self._progress.get(resolved),
+        behind = self._enqueue(resolved, work=work, on_progress=on_progress)
+        return Run(path=resolved, background=True, queued_behind=behind,
+                   progress=self._progress.get(resolved),
                    duration_seconds=time.monotonic() - started)
+
+    def _enqueue(self, resolved: str, *, work,
+                 on_progress: Callable[[IndexProgress], None] | None) -> int:
+        """Join the first-index queue; return how many codebases are ahead of this one."""
+        self._pending.append(_Job(resolved, work, on_progress))
+        if self._worker is None or self._worker.done():
+            self._worker = asyncio.ensure_future(self._drain())
+        return len(self._pending) - 1 + (1 if self._active else 0)
+
+    async def _drain(self) -> None:
+        """Run the queued first indexes in order, one at a time.
+
+        A failure never stops the queue: `_remember` has already recorded it for `status`,
+        and the five codebases behind a broken one still deserve their turn.
+        """
+        while self._pending:
+            job = self._pending.pop(0)
+            self._active = job.path
+            try:
+                # `_remember` has already recorded the failure on the Run that `status`
+                # reads, and re-raising here would end the queue for everyone behind it.
+                with contextlib.suppress(Exception):
+                    await self._start(job.path, work=job.work, stage="indexing",
+                                      on_progress=job.on_progress)
+            finally:
+                self._active = ""
 
     def _join(self, resolved: str, started: float) -> Run | None:
         """Whether this process is already working on that codebase, sync or index alike.
@@ -294,6 +353,12 @@ class Coordinator:
         must join it, and keying the two separately would let them run together and fight
         over the same manifests.
         """
+        for position, job in enumerate(self._pending):
+            if job.path == resolved:
+                # Asked for twice before its turn came: still one job, not two.
+                return Run(path=resolved, joined=True, background=True,
+                           queued_behind=position + (1 if self._active else 0),
+                           duration_seconds=time.monotonic() - started)
         running = self._running.get(resolved)
         if running is None or running.done():
             return None

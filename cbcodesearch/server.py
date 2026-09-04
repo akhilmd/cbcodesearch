@@ -241,7 +241,7 @@ def format_search_result(result, *, filtered: bool = False) -> str:
     return "\n\n".join(blocks)
 
 
-def _status_coda(statuses, *, fresh_index: bool) -> str:
+def _status_coda(statuses, *, fresh_index: bool, queued: bool = False) -> str:
     """The line after a status report that says what to do next, when anything.
 
     Agent guidance, so it belongs to the tool and never to `cbcodesearch status` on a terminal.
@@ -253,7 +253,7 @@ def _status_coda(statuses, *, fresh_index: bool) -> str:
     """
     building = any(status.building or (status.lease is not None and not status.searchable)
                    for status in statuses)
-    if building:
+    if queued or building:
         return ("\n\nStill building: check status again in about a minute and "
                 "show the user the progress above; they cannot see tool results.")
     if fresh_index and statuses and all(status.searchable for status in statuses):
@@ -321,17 +321,29 @@ async def _index_targets(runtime, codebase: str | None) -> list[Path]:
 
 
 async def _index_one(runtime, target: Path, *, rehash: bool):
-    """Sync an indexed codebase, or start its first build. Never waits long for either."""
+    """Sync an indexed codebase, or start its first build. Never waits long for either.
+
+    The choice is a question put to the store, not a branch on which exception came back:
+    `is_indexed` is one answer, where "sync and see what it raises" was two layers deep and
+    picked the wrong branch the moment a new failure mode appeared between them. The
+    `NotIndexed` catch stays as the backstop for a collection dropped in between.
+    """
     from .pipeline.scheduler import Run
     from .store.couchbase import NotIndexed
 
     coordinator = runtime.coordinator
+    resolved = str(k.resolve_root(target))
+    store, _ = await runtime.clients()
+    if not await store.is_indexed(k.collection_name(resolved)):
+        run = await coordinator.index(target)
+        runtime.roots.remember(target)
+        return run
+
     task = asyncio.ensure_future(coordinator.sync(target, rehash=rehash))
     try:
         run = await asyncio.wait_for(asyncio.shield(task), INDEX_WAIT_SECONDS)
     except TimeoutError:
         task.add_done_callback(_consume)
-        resolved = str(k.resolve_root(target))
         run = Run(path=resolved, background=True, progress=coordinator.in_flight(resolved))
     except NotIndexed:
         run = await coordinator.index(target)
@@ -569,9 +581,12 @@ def build_server(settings: Settings | None = None) -> MCPServer:
             store, _ = await runtime.clients()
             if codebase is None:
                 statuses = await all_statuses(store)
-                return (render_all(statuses, roots=runtime.roots.current())
+                return (render_all(statuses, roots=runtime.roots.current(),
+                                   queued=runtime.coordinator.queued(),
+                                   indexing_now=runtime.coordinator.indexing_now())
                         + _status_coda(statuses,
-                                       fresh_index=_fresh_index(runtime.coordinator)))
+                                       fresh_index=_fresh_index(runtime.coordinator),
+                                       queued=bool(runtime.coordinator.queued())))
 
             meta = await _meta_for(store, codebase, roots=runtime.roots.current())
             if meta is None:

@@ -124,6 +124,9 @@ class SyncResult:
     #: Normally empty: the indexes exist by the time a sync runs. Non-empty when this pass
     #: finished what a killed `build_index` started (P-INV-3).
     indexes_built: tuple[str, ...] = ()
+    #: This pass saw every vector index online, built here or already there. What lets the
+    #: *next* idle sync skip the index service entirely.
+    indexes_online: bool = False
     #: P14. Normally empty: the gate is lax enough that ordinary work never reaches it.
     codebook_rebuilt: tuple[str, ...] = ()
     rebuild_seconds: float = 0.0
@@ -258,12 +261,17 @@ async def sync_codebase(root: str | Path, settings: Settings, *,
                              diff, scanned, result,
                              report=report)
 
-        # Normally a no-op (one `system:indexes` query), but it is the only thing that
-        # rescues a collection whose `build_index` was killed before the DDL ran
-        # (P-INV-3): its data would converge here and stay unsearchable forever. The same
-        # call repairs a rebuild that failed after dropping (see `_maybe_rebuild`), which
-        # is why an unchanged pass still makes it when that flag is set.
-        if result.changed or (state is not None and state.rebuild_pending):
+        # One `system:indexes` query, and the only thing that rescues a collection whose
+        # `build_index` was killed before the DDL ran (P-INV-3): its data would converge
+        # here and stay unsearchable forever. `changed` alone was not enough to reach it,
+        # because the run that needs rescuing is the one that leaves nothing to change: it
+        # wrote every document and died before the DDL, so the next sync is idle and used
+        # to skip the repair. Seen live, a codebase sat fully loaded and permanently
+        # unsearchable. `indexes_built_at` is the cheap local answer, already in the state
+        # document this pass has read, and it is set on every collection whose indexes are
+        # known to exist, so a steady-state sync still goes nowhere near the index service.
+        unconfirmed = state is None or not state.indexes_confirmed_at
+        if result.changed or unconfirmed or state.rebuild_pending:
             progress.stage = "building indexes"
             report(force=True)
             await _ensure_indexes(store, collection, meta, result)
@@ -411,6 +419,7 @@ async def _ensure_indexes(store, collection: str, meta, result: SyncResult) -> N
                                  codebase_path=result.codebase_path).ensure(
         dimension=dimension)
     result.indexes_built = outcome.built
+    result.indexes_online = outcome.online
     if outcome.built:
         log.info("sync built %s on %s", ", ".join(outcome.built), collection)
 
@@ -602,6 +611,13 @@ async def _write_state(store, collection: str, state: SyncState | None,
                 else (state.indexes_built_at if state else ""))
     if built_at:
         counters["indexesBuiltAt"] = built_at
+    # Carried forward the same way, but moved by any pass that *saw* them online, not only
+    # by one that built them: a collection built by `build_index` has never had a sync
+    # record a build, and would otherwise re-probe the index service on every pass forever.
+    confirmed_at = (utc_now() if result.indexes_online
+                    else (state.indexes_confirmed_at if state else ""))
+    if confirmed_at:
+        counters["indexesConfirmedAt"] = confirmed_at
 
     if cas and _tree_is_current(previous, diff.tree):
         # The common case on a timer: bump the counters and leave the megabytes alone.
@@ -624,7 +640,8 @@ async def _write_state(store, collection: str, state: SyncState | None,
                          full_hash_counter=counters["fullHashCounter"],
                          churn_since_build=churn.to_document(),
                          rebuild_pending=result.rebuild_pending,
-                         indexes_built_at=built_at).to_document()
+                         indexes_built_at=built_at,
+                         indexes_confirmed_at=confirmed_at).to_document()
     if not await store.write_document(collection, k.SYNC_KEY, document, cas):
         # Another server synced the same codebase while we did. Its snapshot is as valid
         # as ours would have been, and this one is an accelerator: nothing to repair.

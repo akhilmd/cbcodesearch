@@ -608,6 +608,31 @@ async def test_an_idle_sync_does_not_go_near_the_index_service(corpus):
     assert FakeIndexManager.calls == []
 
 
+async def test_an_idle_sync_repairs_a_collection_whose_indexes_were_never_confirmed(corpus):
+    """The live failure this gate exists for: a first index wrote every document and was
+    killed before its BUILD INDEX. The next sync finds nothing to do, and gating the repair
+    on "did this pass change anything" meant the only pass that could fix it was the one
+    that skipped it. The codebase sat fully loaded and permanently unsearchable.
+
+    `indexesConfirmedAt` is the difference between "idle because everything is fine" and
+    "idle because nothing is left to write", and only the first may skip the check.
+    """
+    store = store_for()
+    await seed(corpus, store)
+    # What `build_index` leaves behind: documents and a snapshot, but no sync has ever
+    # seen the indexes online.
+    store.documents[k.SYNC_KEY].pop("indexesConfirmedAt", None)
+    FakeIndexManager.calls = []
+
+    await run(corpus, store)
+
+    assert FakeIndexManager.calls == [(k.collection_name(corpus), 4)]
+    # And having confirmed them, it goes quiet again.
+    FakeIndexManager.calls = []
+    await run(corpus, store)
+    assert FakeIndexManager.calls == []
+
+
 # -- reporting ----------------------------------------------------------------------------
 
 
