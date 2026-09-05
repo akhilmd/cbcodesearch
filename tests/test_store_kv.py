@@ -291,20 +291,22 @@ async def test_batches_are_safe_to_run_concurrently(store, collection):
 # -- read-your-own-writes for the prefix scan (P3, P-INV-9) ----------------------------
 
 
-async def test_a_scan_asks_to_be_consistent_with_our_own_writes(store, collection,
-                                                                monkeypatch):
-    """A KV range scan runs against a *persisted* snapshot, so by default it can miss a
-    document written moments ago; that is why `ScanOptions` carries `consistent_with`.
-    Seen once in 3.2: a scan of 200 just-inserted keys returned 197 while the suite was
-    writing.
+async def test_a_scan_does_not_wait_on_a_consistency_it_cannot_bound(store, collection,
+                                                                     monkeypatch):
+    """The scan used to pass this process's mutation tokens as `consistent_with`, so it
+    could not miss a document it had just written (a scan of 200 just-inserted keys
+    returned 197 once in 3.2, while the suite was writing).
 
-    P3 makes the scan the authority on what a file owns. Silent under-reporting would make
-    the reconcile re-embed existing chunks and make `rebuild()` (P13's exact repair)
-    produce wrong counts.
+    It was removed because of what it costs when the requirement cannot be met, which is
+    what a dropped and recreated bucket leaves behind: the scan waits forever, inside the
+    C++ core, *holding the GIL*. Not just the event loop, the whole interpreter. Seen live
+    twice as a server at 0.3% CPU with a 442 s stale heartbeat, an unanswerable `status`,
+    and five queued codebases that never started. No timeout can rescue that, because the
+    timeout needs the GIL too.
 
-    Asserted on the scan's options, not a document count: the under-report needs a
-    backed-up disk queue, and on an idle single node counting passes either way (and did),
-    hence a white-box test.
+    What a lagging scan costs instead: re-inserting a chunk that is already there, which is
+    free because chunks are content-addressed, and an orphan found by the next sweep rather
+    than this pass. Both recoverable, which a frozen interpreter is not.
     """
     key, document = chunk_doc("a.go", "one")
     await store.insert_many(collection, {key: document})
@@ -320,15 +322,38 @@ async def test_a_scan_asks_to_be_consistent_with_our_own_writes(store, collectio
     monkeypatch.setattr(handle, "scan", capturing_scan)
     assert await store.scan_file_chunk_keys(collection, "a.go") == [key]
 
+    assert "consistent_with" not in captured["options"]
+    assert captured["options"].get("timeout") is not None, "and it still has a deadline"
+
+
+async def test_a_caller_can_still_opt_into_read_your_own_writes(store, collection,
+                                                                monkeypatch):
+    """The mechanism stays available for a caller that can prove its tokens are
+    satisfiable; it is only the unconditional default that was dangerous."""
+    from cbcodesearch.store.couchbase import _TRACKED
+
+    key, document = chunk_doc("a.go", "one")
+    await store.insert_many(collection, {key: document})
+
+    handle = await store.collection(collection)
+    captured = {}
+    real_scan = handle.scan
+
+    def capturing_scan(scan_type, options):
+        captured["options"] = dict(options)
+        return real_scan(scan_type, options)
+
+    monkeypatch.setattr(handle, "scan", capturing_scan)
+    await store.scan_file_chunk_keys(collection, "a.go", consistent_with=_TRACKED)
+
     state = captured["options"].get("consistent_with")
-    assert state is not None, "the scan must wait for what we just wrote"
-    assert len(state._sv) > 0, "and the state must actually carry tokens"
+    assert state is not None and len(state._sv) > 0
 
 
-async def test_a_scan_that_opts_out_sends_no_mutation_state(store, collection,
-                                                            monkeypatch):
-    """Waiting on persistence costs latency, so a caller that can tolerate lag says so
-    explicitly rather than by accident."""
+async def test_an_explicit_none_also_sends_no_mutation_state(store, collection,
+                                                             monkeypatch):
+    """The explicit form of today's default, kept so the parameter keeps meaning what it
+    says rather than being ignored."""
     key, document = chunk_doc("a.go", "one")
     await store.insert_many(collection, {key: document})
 

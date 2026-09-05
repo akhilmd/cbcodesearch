@@ -564,6 +564,10 @@ class CouchbaseStore:
         The highest token per partition bounds this at the bucket's 1,024 vbuckets however
         long the process runs; `MutationState` holds a plain `set`, so handing it every
         write would grow without limit.
+
+        Kept, though `scan_keys` no longer asks for it by default: the tokens are the only
+        record of what this process has written, and they cost one comparison per write.
+        See `scan_keys` for why the scan stopped waiting on them.
         """
         tracked = self._mutations.setdefault(collection_name, {})
         for outcome in outcomes:
@@ -908,19 +912,29 @@ class CouchbaseStore:
     # -- prefix scan: the authority on what a file owns (P-INV-9, P3) ------------------
 
     async def scan_keys(self, collection_name: str, prefix: str, *,
-                        consistent_with: Any = _TRACKED) -> list[str]:
+                        consistent_with: Any = None) -> list[str]:
         """Every key under `prefix`, ids only.
 
         **Not a secondary index** (P-INV-9): a stale index read during a delete strands
         orphaned chunks permanently, since nothing will list them again. The KV scan reads
         the data itself.
 
-        **Not automatically read-your-own-writes either.** The scan runs against a
-        persisted snapshot and can miss a document written moments ago (measured in 3.2:
-        197 of 200 just-inserted keys, under load). Every batch write records its mutation
-        tokens and the scan is made `consistent_with` them, so the authority claim holds
-        for this process's own writes, which the reconcile depends on. Pass
-        `consistent_with=None` to opt out where lag is acceptable.
+        **And deliberately not read-your-own-writes.** The scan runs against a persisted
+        snapshot and can miss a document written moments ago (measured in 3.2: 197 of 200
+        just-inserted keys, under load). `ScanOptions.consistent_with` fixes that, and this
+        used to pass every write's mutation tokens by default. It cost far more than it
+        bought: a consistency requirement that can never be satisfied, which is what a
+        recreated bucket leaves behind, makes the scan wait *forever*, and it waits inside
+        the C++ core while holding the GIL. Not the event loop: the whole interpreter.
+        Observed live, twice, as a server at 0.3% CPU with a heartbeat 442 s stale, `status`
+        unanswerable, and five queued codebases that never started. No in-process timeout
+        can save that, because the timeout needs the GIL too.
+
+        A lagging scan costs a re-insert of a chunk that is already there, which is free
+        (content-addressed: the write is a no-op) and an orphan found by the next sweep
+        rather than this pass. Both are recoverable; a frozen interpreter is not. Pass
+        `consistent_with=_TRACKED` to opt back in where a caller can prove the state is
+        satisfiable.
 
         Cost (findings 0.9b): ~60 ms fixed (every scan fans out over all 1,024 vbuckets)
         plus ~0.15 ms/key. Fine per changed file; a sync touching hundreds of files should
@@ -993,13 +1007,13 @@ class CouchbaseStore:
                 return ids
 
     async def scan_file_chunk_keys(self, collection_name: str, relative_path: str, *,
-                                   consistent_with: Any = _TRACKED) -> list[str]:
+                                   consistent_with: Any = None) -> list[str]:
         """The chunks Couchbase actually holds for one file: the reconcile's authority."""
         return await self.scan_keys(collection_name, k.chunk_key_prefix(relative_path),
                                     consistent_with=consistent_with)
 
     async def scan_all_chunk_keys(self, collection_name: str, *,
-                                  consistent_with: Any = _TRACKED) -> list[str]:
+                                  consistent_with: Any = None) -> list[str]:
         """Every chunk key in the collection, in one scan.
 
         The batched alternative to per-file scans when a sync touches many files: one fixed
