@@ -30,17 +30,20 @@ from datetime import UTC, datetime
 from .store import keys as k
 from .store.couchbase import CouchbaseStore
 from .store.indexes import ALL_INDEXES, ONLINE, VECTOR_INDEXES, BuildProgress, IndexManager
+from .store.lease import STALE_AFTER_SECONDS
 from .store.schema import Lease, Meta, SyncState
 
 log = logging.getLogger(__name__)
 
-#: A lease outlives its holder by design (P6: TTL, not liveness), up to ten minutes by
-#: default before another server retries. Correct and safe, but a status report that
+#: A lease outlives its holder by design (P6: TTL, not liveness), so a status report that
 #: cannot tell "actively working" from "orphaned, waiting out the TTL" is as good as wrong
-#: to whoever reads it. A holder healthy enough to do anything heartbeats every 30s
-#: (`DEFAULT_HEARTBEAT_SECONDS`); missing three in a row is a real signal, not a
-#: scheduling hiccup on a busy machine.
-STALE_LEASE_SECONDS = 90.0
+#: to whoever reads it. A holder healthy enough to do anything heartbeats every 30s, so
+#: three missed beats is a real signal rather than a slow batch.
+#:
+#: The same threshold the lease uses to decide a holder is gone, imported rather than
+#: repeated: a report that says "likely dead" while `index` refuses to take over is the
+#: one contradiction a reader cannot act on, and two constants is how that happens.
+STALE_LEASE_SECONDS = float(STALE_AFTER_SECONDS)
 
 
 @dataclass

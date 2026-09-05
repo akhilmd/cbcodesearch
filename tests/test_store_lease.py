@@ -219,6 +219,66 @@ async def test_the_next_server_takes_over_after_a_crash(leased):
         await other_store.close()
 
 
+async def test_a_silent_holder_is_taken_over_without_waiting_out_the_ttl(leased,
+                                                                          monkeypatch):
+    """The wait that made this unusable: `status` called a holder likely dead after three
+    missed heartbeats, and `index` still refused to touch it for the rest of the ten-minute
+    TTL. A user watched a codebase sit behind a pid the report itself called dead, with
+    nothing to do about it.
+    """
+    monkeypatch.setattr("cbcodesearch.store.lease.STALE_AFTER_SECONDS", 0.5)
+    await leased.acquire(stage="embedding")  # "crash": no release, no heartbeat
+    await asyncio.sleep(0.6)
+
+    other_store, other = await second_server(leased.collection)
+    try:
+        taken = await other.acquire(stage="scanning")
+        assert (await other.read(k.SYNC_LEASE_KEY)).holder == other.identity
+        assert taken.cas
+        await taken.release()
+    finally:
+        await other_store.close()
+
+
+async def test_a_holder_that_is_still_beating_keeps_its_lease(leased, monkeypatch):
+    """The other half, and the one that matters: the takeover must not cut in front of
+    live work. A slow batch heartbeats, every beat moves the CAS, and the replace loses."""
+    monkeypatch.setattr("cbcodesearch.store.lease.STALE_AFTER_SECONDS", 0.5)
+    handle = await leased.acquire(stage="embedding")
+    await asyncio.sleep(0.6)
+    await handle.heartbeat(stage="embedding")  # a slow but living holder
+
+    other_store, other = await second_server(leased.collection)
+    try:
+        with pytest.raises(LeaseHeld) as excinfo:
+            await other.acquire()
+        assert excinfo.value.holder.holder == leased.identity
+    finally:
+        await other_store.close()
+        await handle.release()
+
+
+async def test_only_one_of_several_takeovers_wins(leased, monkeypatch):
+    """Three servers finding the same dead holder at the same moment is the ordinary case
+    with several editor windows open. The CAS is what keeps it to one winner, the same
+    property the insert gave the uncontended path."""
+    monkeypatch.setattr("cbcodesearch.store.lease.STALE_AFTER_SECONDS", 0.5)
+    await leased.acquire(stage="embedding")
+    await asyncio.sleep(0.6)
+
+    servers = [await second_server(leased.collection) for _ in range(3)]
+    try:
+        outcomes = await asyncio.gather(
+            *(manager.acquire() for _, manager in servers), return_exceptions=True)
+        winners = [o for o in outcomes if not isinstance(o, BaseException)]
+        assert len(winners) == 1, f"{len(winners)} servers took the same lease"
+        assert all(isinstance(o, LeaseHeld) for o in outcomes if o not in winners)
+        await winners[0].release()
+    finally:
+        for store_, _ in servers:
+            await store_.close()
+
+
 async def test_releasing_someone_elses_lease_is_refused(leased):
     """After an expiry the key may be held by a third party; a late release from the old
     holder would hand a fourth server a lease the third one believes it holds."""

@@ -44,6 +44,16 @@ DEFAULT_TTL_SECONDS = 600
 #: Renewal interval. Well inside the TTL so a couple of missed beats are survivable.
 DEFAULT_HEARTBEAT_SECONDS = 30
 
+#: When a holder has missed this many seconds of heartbeats, the next server to want the
+#: lease takes it rather than waiting out the TTL. Three missed beats: a slow batch keeps
+#: its lease, a killed process does not keep it for another eight minutes.
+#:
+#: `status` has always drawn the line here and said "likely dead". The trouble was that
+#: only the report believed it: `index` waited for the full TTL, so a user watched a
+#: codebase sit behind a lease held by a pid that `status` itself called dead, with no way
+#: to clear it. One threshold, so the report and the decision cannot disagree.
+STALE_AFTER_SECONDS = 3 * DEFAULT_HEARTBEAT_SECONDS
+
 
 class LeaseHeld(Exception):
     """Someone else holds it. Carries their document, because the useful thing to do is
@@ -140,10 +150,17 @@ class LeaseManager:
 
     async def acquire(self, key: str = k.SYNC_LEASE_KEY, *, stage: str = "starting",
                       files_total: int = 0) -> LeaseHandle:
-        """`insert` with a TTL. Success means it is ours; `DocumentExists` means it is not.
+        """`insert` with a TTL, or take over from a holder that has stopped heartbeating.
 
-        Insert is the whole mechanism: it is atomic, so two servers cannot both win and no
-        read-then-write race exists.
+        Insert is still the whole mechanism for the ordinary case: it is atomic, so two
+        servers cannot both win and no read-then-write race exists. `DocumentExists` used
+        to end it there, which meant a killed process kept its codebase to itself for the
+        rest of the TTL while a live server sat next to it with nothing to do.
+
+        So a lease whose heartbeat has stopped (P6: the TTL outlives a dead holder by
+        design) is taken over with a CAS replace, which keeps the "exactly one winner"
+        property the insert had: whoever's replace lands first owns it, and the loser sees
+        `CasMismatch` and reports the new holder.
         """
         from couchbase.exceptions import DocumentExistsException
         from couchbase.options import InsertOptions
@@ -151,12 +168,55 @@ class LeaseManager:
         lease = Lease(holder=self.identity, host=socket.gethostname(),
                       pid=_pid_of(self.identity), stage=stage, files_total=files_total)
         collection = await self.store.collection(self.collection)
+        for _ in range(2):  # the second pass is for a lease that expired mid-decision
+            try:
+                result = await collection.insert(
+                    key, lease.to_document(),
+                    InsertOptions(expiry=timedelta(seconds=self.ttl_seconds)))
+            except DocumentExistsException:
+                taken = await self._take_over(collection, key, lease)
+                if taken is not None:
+                    return taken
+                held = await self.read(key)
+                if held is None:
+                    continue  # it expired while we looked; the insert can win now
+                raise LeaseHeld(key, held) from None
+            return LeaseHandle(self.store, self.collection, key, lease, self.ttl_seconds,
+                               result.cas)
+        raise LeaseHeld(key, await self.read(key))
+
+    async def _take_over(self, collection, key: str, lease: Lease) -> LeaseHandle | None:
+        """Steal the lease if its holder has gone quiet, else None.
+
+        Quiet is measured from the holder's own last heartbeat, not from anything this
+        process knows, so every server draws the same line at the same moment. The CAS is
+        what makes it safe: a holder that is merely slow renews its lease and moves the
+        CAS on, and this replace fails rather than cutting in front of live work.
+        """
+        from couchbase.exceptions import (
+            CasMismatchException,
+            DocumentNotFoundException,
+        )
+        from couchbase.options import ReplaceOptions
+
         try:
-            result = await collection.insert(
+            found = await collection.get(key)
+        except DocumentNotFoundException:
+            return None
+        held = Lease.from_document(found.content_as[dict])
+        age = age_seconds(held)
+        if age <= STALE_AFTER_SECONDS:
+            return None
+        try:
+            result = await collection.replace(
                 key, lease.to_document(),
-                InsertOptions(expiry=timedelta(seconds=self.ttl_seconds)))
-        except DocumentExistsException:
-            raise LeaseHeld(key, await self.read(key)) from None
+                ReplaceOptions(cas=found.cas, expiry=timedelta(seconds=self.ttl_seconds)))
+        except (CasMismatchException, DocumentNotFoundException):
+            # Someone else took it, or it expired: either way it is not ours, and the
+            # caller reports whoever has it now.
+            return None
+        log.info("took over %s from %s (pid %s), silent for %.0fs", key, held.holder,
+                 held.pid, age)
         return LeaseHandle(self.store, self.collection, key, lease, self.ttl_seconds,
                            result.cas)
 
@@ -194,10 +254,16 @@ def _pid_of(identity: str) -> int:
 
 
 def age_seconds(lease: Lease) -> float:
-    """How long ago the holder last heartbeated, for status reporting.
+    """How long ago the holder last heartbeated.
 
-    Both timestamps come from the holder's clock, so this is a rough figure for humans,
-    never a liveness decision. Expiry is Couchbase's job (P6).
+    The heartbeat is written on the holder's clock and read on ours, so this is rough, and
+    it is deliberately *not* the thing that makes a takeover safe: a clock skewed far
+    enough would call a working holder stale. What makes it safe is the CAS on the replace.
+    A holder alive enough to matter is heartbeating, every beat moves the CAS, and the
+    takeover loses. This figure only decides when it is worth trying.
+
+    Expiry remains Couchbase's job (P6); this shortens the wait, it does not replace it.
+    An unreadable timestamp reads as 0, so the answer to "is this holder gone" is no.
     """
     try:
         # 3.11's fromisoformat parses the trailing Z directly.
