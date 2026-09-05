@@ -37,8 +37,10 @@ log = logging.getLogger(__name__)
 DENSE_INDEX = "ix_dense"
 SPARSE_INDEX = "ix_sparse"
 #: A *named* primary index, so it can be deferred and built in the same `BUILD INDEX` as
-#: the vector indexes (an unnamed `CREATE PRIMARY INDEX` cannot be). It exists for
-#: inspection and status queries, and it is also what makes a mis-typed vector scan degrade
+#: the vector indexes (an unnamed `CREATE PRIMARY INDEX` cannot be). It serves the key
+#: enumeration (`CouchbaseStore.scan_keys`, a `META().id` range) once built; before that
+#: the query service's `#sequentialscan` does, 20x slower per file and still bounded. It
+#: also exists for inspection, and it is what makes a mis-typed vector scan degrade
 #: silently instead of failing, the hazard `verify_plan` exists to catch.
 PRIMARY_INDEX = "ix_primary"
 

@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import random
 import socket
 import uuid
 from collections.abc import Iterable, Mapping
@@ -54,15 +53,19 @@ CREATE_POLL_INTERVAL = 0.25
 #: ~22 s of insert time against ~45 min of embedding, so this is not worth tuning further.
 KV_CONCURRENCY = 32
 
-#: A KV range scan can refuse to start on a collection the management API has already
-#: acknowledged, because the KV nodes have not yet caught up with the new manifest.
-#: Measured in 3.2: roughly one run in three of the statistics suite hit it, on whichever
-#: rebuild test ran first after a `create_collection`. Six attempts over a capped
-#: half-second is far longer than propagation takes and still bounded, so a broken cluster
-#: fails rather than hangs.
-SCAN_START_ATTEMPTS = 6
-SCAN_BACKOFF_BASE_SECONDS = 0.02
-SCAN_BACKOFF_CAP_SECONDS = 0.5
+#: The key enumeration is a SQL++ range on `META().id`, served by the query service. It is
+#: bounded by this server-side deadline: a slow enumeration is a failed pass that the next
+#: sync retries, never a frozen process. Measured on the live cluster: one file's chunks in
+#: 3 ms with `ix_primary`, 63 ms via `#sequentialscan` before it exists; a whole 3k-chunk
+#: collection in 0.2-0.5 s.
+KEY_QUERY_TIMEOUT_SECONDS = 60.0
+#: The query service learns about a new collection on its own schedule (P-INV-7's sibling,
+#: see `IndexManager._create_when_visible`): a query fired straight after
+#: `create_collection` can be refused with "Keyspace not found". Every first sync of a new
+#: codebase does exactly that, so the refusal is retried for as long as propagation has
+#: ever been seen to take, and no longer.
+KEY_QUERY_KEYSPACE_WAIT_SECONDS = 30.0
+KEY_QUERY_POLL_SECONDS = 0.5
 
 
 #: Distinguishes "use what this process has written" from an explicit `None`, which
@@ -70,18 +73,7 @@ SCAN_BACKOFF_CAP_SECONDS = 0.5
 _TRACKED = object()
 
 
-#: A whole-collection scan is ~60 ms fixed plus ~0.15 ms/key (findings 0.9b), so 15k keys
-#: is a few seconds. Two minutes is far past any healthy scan and well short of the lease
-#: TTL, which is what decides whether a wedged run looks dead to everyone else.
-SCAN_TIMEOUT_SECONDS = 120.0
-#: How much longer than the server's own deadline to wait before giving the loop back.
-SCAN_TIMEOUT_GRACE = 15.0
 
-
-def _scan_backoff(attempt: int) -> float:
-    """Full-jitter backoff, the same shape the statistics CAS loop uses."""
-    ceiling = min(SCAN_BACKOFF_CAP_SECONDS, SCAN_BACKOFF_BASE_SECONDS * 2 ** attempt)
-    return random.uniform(0, ceiling)
 
 
 def timeout_exceptions() -> tuple[type[Exception], ...]:
@@ -203,7 +195,7 @@ class CouchbaseStore:
         self._management_url: str | None = None
         self._index_service_url: str | None = None
         #: collection -> partition id -> newest mutation token this process wrote there,
-        #: so a prefix scan can be made consistent with our own writes.
+        #: so a key enumeration can be made consistent with our own writes (AT_PLUS).
         self._mutations: dict[str, dict[int, Any]] = {}
 
     # -- lifecycle ---------------------------------------------------------------------
@@ -550,16 +542,17 @@ class CouchbaseStore:
         self._record_mutations(collection_name, outcomes)
         return dict(zip(keys, outcomes, strict=True))
 
-    # -- read-your-own-writes for the prefix scan --------------------------------------
+    # -- read-your-own-writes for the key enumeration ----------------------------------
 
     def _record_mutations(self, collection_name: str, outcomes: Iterable[Any]) -> None:
         """Remember the newest sequence number seen per partition.
 
-        A KV range scan is **not** read-your-own-writes by default: it runs against a
-        persisted snapshot, so a just-written document can be missing. That is why
-        `ScanOptions` has `consistent_with`. Under load it bites: a scan of 200 documents
-        inserted a moment earlier returned 197 (3.2, while the rest of the suite was
-        writing).
+        A key enumeration is not read-your-own-writes unless asked: the KV range scan ran
+        against a persisted snapshot, and a query at NOT_BOUNDED reads an index that may
+        not have caught up. Under load it bites: a scan of 200 documents inserted a moment
+        earlier returned 197 (3.2, while the rest of the suite was writing). These tokens
+        are what a caller hands to `scan_keys(consistent_with=_TRACKED)` to wait for exactly
+        this process's writes and nothing more (AT_PLUS).
 
         The highest token per partition bounds this at the bucket's 1,024 vbuckets however
         long the process runs; `MutationState` holds a plain `set`, so handing it every
@@ -567,7 +560,8 @@ class CouchbaseStore:
 
         Kept, though `scan_keys` no longer asks for it by default: the tokens are the only
         record of what this process has written, and they cost one comparison per write.
-        See `scan_keys` for why the scan stopped waiting on them.
+        `scan_keys(consistent_with=_TRACKED)` hands them to the query service as AT_PLUS,
+        which is the bounded form of what the KV scan's `consistent_with` was.
         """
         tracked = self._mutations.setdefault(collection_name, {})
         for outcome in outcomes:
@@ -909,102 +903,73 @@ class CouchbaseStore:
             spans[key] = (outcome.content_as[int](0), outcome.content_as[int](1))
         return spans
 
-    # -- prefix scan: the authority on what a file owns (P-INV-9, P3) ------------------
+    # -- key enumeration: the authority on what a file owns (P-INV-9, P3) ---------------
 
     async def scan_keys(self, collection_name: str, prefix: str, *,
                         consistent_with: Any = None) -> list[str]:
-        """Every key under `prefix`, ids only.
+        """Every key under `prefix`, ids only, as a SQL++ range on `META().id`.
 
-        **Not a secondary index** (P-INV-9): a stale index read during a delete strands
-        orphaned chunks permanently, since nothing will list them again. The KV scan reads
-        the data itself.
+        **Why not the KV range scan.** This used to be `collection.scan(PrefixScan(...))`,
+        chosen for P-INV-9 because it reads the data rather than an index. It deadlocks the
+        interpreter, and it took three frozen servers and a full thread dump to see how.
+        The async SDK submits a scan synchronously: `__aiter__` calls into the C++ core,
+        which blocks on a future *while holding the GIL* until the range-scan orchestrator
+        has started. Starting it needs KV responses. Those arrive on the SDK's asio IO
+        thread, which delivers every response by calling back into Python, and so needs
+        the GIL, and so waits behind the submit. ABBA: the scan waits for the IO thread,
+        the IO thread waits for the scan. The sample shows exactly that, the IO thread in
+        `take_gil` under `asio::io_context::run`, the submit in `handle_range_scan_op`
+        holding what it wants.
 
-        **And deliberately not read-your-own-writes.** The scan runs against a persisted
-        snapshot and can miss a document written moments ago (measured in 3.2: 197 of 200
-        just-inserted keys, under load). `ScanOptions.consistent_with` fixes that, and this
-        used to pass every write's mutation tokens by default. It cost far more than it
-        bought: a consistency requirement that can never be satisfied, which is what a
-        recreated bucket leaves behind, makes the scan wait *forever*, and it waits inside
-        the C++ core while holding the GIL. Not the event loop: the whole interpreter.
-        Observed live, twice, as a server at 0.3% CPU with a heartbeat 442 s stale, `status`
-        unanswerable, and five queued codebases that never started. No in-process timeout
-        can save that, because the timeout needs the GIL too.
+        It needs one other KV response to be in flight at the moment of submit, so a scan
+        from an idle process always completes (which is why the probe kept exonerating the
+        cluster) and a scan from a server that is heartbeating, embedding, or answering
+        `status` eventually does not. Moving the submit to a thread changed which thread
+        held the GIL and nothing else. Dropping `consistent_with` shortened the window and
+        nothing else. No Python-side timeout can end it, because ending it needs the GIL.
 
-        A lagging scan costs a re-insert of a chunk that is already there, which is free
-        (content-addressed: the write is a no-op) and an orphan found by the next sweep
-        rather than this pass. Both are recoverable; a frozen interpreter is not. Pass
-        `consistent_with=_TRACKED` to opt back in where a caller can prove the state is
-        satisfiable.
-
-        Cost (findings 0.9b): ~60 ms fixed (every scan fans out over all 1,024 vbuckets)
-        plus ~0.15 ms/key. Fine per changed file; a sync touching hundreds of files should
-        scan the whole collection once instead.
+        **The query service does the same enumeration without touching our interpreter.**
+        `META().id >= $lo AND META().id < $hi` is a sargable key range: on `ix_primary` when
+        it exists, and on `#sequentialscan` before it does, so this works from the first
+        document of a first index. Every timeout is enforced by the server, so the worst
+        case is a failed pass that the next sync retries. `REQUEST_PLUS` makes the read
+        see every mutation acknowledged before it, which keeps P-INV-9's actual concern,
+        a delete read stale stranding orphans nothing will ever list again, at the cost of
+        the index catching up first: milliseconds, and bounded like everything else here.
+        Pass `consistent_with=_TRACKED` to wait only for this process's own writes (AT_PLUS)
+        instead, or `None` to accept a lagging read.
         """
-        from datetime import timedelta
+        from couchbase.exceptions import KeyspaceNotFoundException
+        from couchbase.n1ql import QueryScanConsistency
 
-        from couchbase.exceptions import UnsuccessfulOperationException
-        from couchbase.kv_range_scan import PrefixScan
-        from couchbase.options import ScanOptions
+        # The typed not-found first (P-INV-7), before the query service can turn a missing
+        # collection into a misleading "keyspace not found" that reads like propagation.
+        await self.collection(collection_name)
 
-        collection = await self.collection(collection_name)
+        options: dict[str, Any] = {
+            "named_parameters": {"lo": prefix, "hi": prefix + "~"},
+            "timeout": timedelta(seconds=KEY_QUERY_TIMEOUT_SECONDS),
+            "read_only": True,
+        }
         state = self.mutation_state(collection_name) if consistent_with is _TRACKED \
             else consistent_with
-        limit = timedelta(seconds=SCAN_TIMEOUT_SECONDS)
-        options = (ScanOptions(ids_only=True, timeout=limit) if state is None
-                   else ScanOptions(ids_only=True, timeout=limit, consistent_with=state))
+        if state is not None:
+            options["consistent_with"] = state
+        else:
+            options["scan_consistency"] = QueryScanConsistency.REQUEST_PLUS
+        statement = (f"SELECT RAW META().id FROM {self.keyspace(collection_name)} "
+                     f"WHERE META().id >= $lo AND META().id < $hi")
 
-        for attempt in range(SCAN_START_ATTEMPTS):
-            try:
-                return await self._scan_ids(collection.scan(PrefixScan(prefix), options))
-            except UnsuccessfulOperationException as exc:
-                # "Unable to start scan operation": the collection exists but the KV nodes
-                # have not caught up with the manifest that created it. Every first index
-                # does create → insert → scan, so this is the common path, and the scan is
-                # P3's authority: failing here would abort an index of a brand-new codebase
-                # perhaps one run in five.
-                if attempt == SCAN_START_ATTEMPTS - 1:
-                    raise StoreError(
-                        f"could not start a range scan on {collection_name} after "
-                        f"{SCAN_START_ATTEMPTS} attempts: {exc}") from exc
-                await asyncio.sleep(_scan_backoff(attempt))
-            except Exception as exc:
-                raise await self.translate_timeout(collection_name, exc) from exc
-        raise AssertionError("unreachable")  # pragma: no cover
-
-    async def _scan_ids(self, scan) -> list[str]:
-        """Start the scan off the event loop, because the SDK starts it *on* it.
-
-        `async for` over a scan calls `__aiter__`, and the async SDK's `__aiter__` is not
-        async: it calls `_submit_scan`, which calls straight into the C++ core and blocks
-        the calling thread on a `std::future` until the range-scan orchestrator answers
-        (`acouchbase/kv_range_scan.py`; rows after that are fetched in an executor, so only
-        the submit is on the loop). The calling thread is the event loop, so a scan that
-        does not come back quickly stops *everything*: lease heartbeats, the sync timer,
-        and every tool call the server is serving.
-
-        Seen live, and only visible in a stack sample: a server sat at 0.3% CPU with its
-        heartbeat 444 s stale, `status` hanging, five queued codebases never starting, all
-        of it inside one `handle_range_scan_op`. The lease then decayed until the *live*
-        holder was reported as likely dead.
-
-        `to_thread` moves the blocking submit off the loop. The timeout in `ScanOptions` is
-        what ends it; `wait_for` is the backstop for a core that ignores its own deadline,
-        and gives the loop back even though the orphaned thread has to finish on its own.
-
-        The rows are then pulled with `__anext__` rather than `async for`, because `async
-        for` would call `__aiter__` a second time and submit again. Today's SDK makes that
-        a no-op through a `started_streaming` flag, which is a thin thing to rest a frozen
-        server on.
-        """
-        iterator = await asyncio.wait_for(
-            asyncio.to_thread(scan.__aiter__),
-            timeout=SCAN_TIMEOUT_SECONDS + SCAN_TIMEOUT_GRACE)
-        ids: list[str] = []
+        deadline = asyncio.get_running_loop().time() + KEY_QUERY_KEYSPACE_WAIT_SECONDS
         while True:
             try:
-                ids.append((await iterator.__anext__()).id)
-            except StopAsyncIteration:
-                return ids
+                return await self.query(statement, **options)
+            except KeyspaceNotFoundException:
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise
+                await asyncio.sleep(KEY_QUERY_POLL_SECONDS)
+            except Exception as exc:
+                raise await self.translate_timeout(collection_name, exc) from exc
 
     async def scan_file_chunk_keys(self, collection_name: str, relative_path: str, *,
                                    consistent_with: Any = None) -> list[str]:

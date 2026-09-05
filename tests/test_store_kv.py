@@ -291,84 +291,124 @@ async def test_batches_are_safe_to_run_concurrently(store, collection):
 # -- read-your-own-writes for the prefix scan (P3, P-INV-9) ----------------------------
 
 
-async def test_a_scan_does_not_wait_on_a_consistency_it_cannot_bound(store, collection,
-                                                                     monkeypatch):
-    """The scan used to pass this process's mutation tokens as `consistent_with`, so it
-    could not miss a document it had just written (a scan of 200 just-inserted keys
-    returned 197 once in 3.2, while the suite was writing).
+def _capture_queries(store, monkeypatch):
+    """Route `store.query` through a recorder that returns nothing, for white-box asserts
+    on what the enumeration asks the query service for."""
+    captured = []
 
-    It was removed because of what it costs when the requirement cannot be met, which is
-    what a dropped and recreated bucket leaves behind: the scan waits forever, inside the
-    C++ core, *holding the GIL*. Not just the event loop, the whole interpreter. Seen live
-    twice as a server at 0.3% CPU with a 442 s stale heartbeat, an unanswerable `status`,
-    and five queued codebases that never started. No timeout can rescue that, because the
-    timeout needs the GIL too.
+    async def recording_query(statement, **options):
+        captured.append((statement, options))
+        return []
 
-    What a lagging scan costs instead: re-inserting a chunk that is already there, which is
-    free because chunks are content-addressed, and an orphan found by the next sweep rather
-    than this pass. Both recoverable, which a frozen interpreter is not.
+    monkeypatch.setattr(store, "query", recording_query)
+    return captured
+
+
+async def test_the_enumeration_never_calls_the_kv_range_scan(store, collection, monkeypatch):
+    """The deadlock had three ingredients, and this is the one we control: the SDK's
+    `collection.scan` submits synchronously while holding the GIL, its IO thread needs the
+    GIL to deliver any other in-flight response, and a busy server always has one in
+    flight. Three servers froze at 0.3% CPU, heartbeats went stale under live holders,
+    and `status` stopped answering, all inside one `handle_range_scan_op`.
+
+    So the assertion is not on speed or on options. It is that the primitive is never
+    reached: a `scan` that would explode is installed, and the enumeration still answers.
     """
     key, document = chunk_doc("a.go", "one")
     await store.insert_many(collection, {key: document})
 
     handle = await store.collection(collection)
-    captured = {}
-    real_scan = handle.scan
 
-    def capturing_scan(scan_type, options):
-        captured["options"] = dict(options)
-        return real_scan(scan_type, options)
+    def forbidden_scan(*_args, **_kwargs):
+        raise AssertionError("collection.scan() was called; that path deadlocks the interpreter")
 
-    monkeypatch.setattr(handle, "scan", capturing_scan)
+    monkeypatch.setattr(handle, "scan", forbidden_scan)
+
     assert await store.scan_file_chunk_keys(collection, "a.go") == [key]
+    assert await store.scan_all_chunk_keys(collection) == [key]
 
-    assert "consistent_with" not in captured["options"]
-    assert captured["options"].get("timeout") is not None, "and it still has a deadline"
+
+async def test_the_enumeration_is_a_bounded_key_range_at_request_plus(store, collection,
+                                                                       monkeypatch):
+    """What replaces P-INV-9's "read the data, not an index": a sargable `META().id` range,
+    a server-enforced timeout, and REQUEST_PLUS so a delete is never read from an index
+    that has not caught up. Every one of those is a property the KV scan could not give us
+    without holding the GIL to get it."""
+    from couchbase.n1ql import QueryScanConsistency
+
+    captured = _capture_queries(store, monkeypatch)
+    await store.scan_file_chunk_keys(collection, "a.go")
+
+    (statement, options), = captured
+    prefix = k.chunk_key_prefix("a.go")
+    assert "META().id >= $lo AND META().id < $hi" in statement
+    assert options["named_parameters"] == {"lo": prefix, "hi": prefix + "~"}
+    assert options["scan_consistency"] is QueryScanConsistency.REQUEST_PLUS
+    assert options["timeout"].total_seconds() > 0
+    assert options["read_only"] is True
+    assert "consistent_with" not in options
 
 
 async def test_a_caller_can_still_opt_into_read_your_own_writes(store, collection,
                                                                 monkeypatch):
-    """The mechanism stays available for a caller that can prove its tokens are
-    satisfiable; it is only the unconditional default that was dangerous."""
+    """The mechanism stays: `_TRACKED` hands this process's mutation tokens to the query
+    service as AT_PLUS, which waits for exactly those writes and no others. Bounded by the
+    server, unlike the KV scan's version of the same option."""
     from cbcodesearch.store.couchbase import _TRACKED
 
     key, document = chunk_doc("a.go", "one")
     await store.insert_many(collection, {key: document})
 
-    handle = await store.collection(collection)
-    captured = {}
-    real_scan = handle.scan
-
-    def capturing_scan(scan_type, options):
-        captured["options"] = dict(options)
-        return real_scan(scan_type, options)
-
-    monkeypatch.setattr(handle, "scan", capturing_scan)
+    captured = _capture_queries(store, monkeypatch)
     await store.scan_file_chunk_keys(collection, "a.go", consistent_with=_TRACKED)
 
-    state = captured["options"].get("consistent_with")
-    assert state is not None and len(state._sv) > 0
+    (_statement, options), = captured
+    assert options["consistent_with"] is not None and len(options["consistent_with"]._sv) > 0
+    assert "scan_consistency" not in options, "AT_PLUS and REQUEST_PLUS are exclusive"
 
 
-async def test_an_explicit_none_also_sends_no_mutation_state(store, collection,
-                                                             monkeypatch):
-    """The explicit form of today's default, kept so the parameter keeps meaning what it
-    says rather than being ignored."""
-    key, document = chunk_doc("a.go", "one")
-    await store.insert_many(collection, {key: document})
+async def test_an_explicit_none_reads_at_request_plus_too(store, collection, monkeypatch):
+    """`None` means no *mutation-token* requirement; it does not mean an unbounded stale
+    read. The default consistency is the floor either way."""
+    from couchbase.n1ql import QueryScanConsistency
 
-    handle = await store.collection(collection)
-    captured = {}
-    real_scan = handle.scan
-
-    def capturing_scan(scan_type, options):
-        captured["options"] = dict(options)
-        return real_scan(scan_type, options)
-
-    monkeypatch.setattr(handle, "scan", capturing_scan)
+    captured = _capture_queries(store, monkeypatch)
     await store.scan_file_chunk_keys(collection, "a.go", consistent_with=None)
 
-    assert "consistent_with" not in captured["options"]
+    (_statement, options), = captured
+    assert "consistent_with" not in options
+    assert options["scan_consistency"] is QueryScanConsistency.REQUEST_PLUS
+
+
+async def test_the_enumeration_survives_concurrent_kv_traffic(store, collection):
+    """The live shape of the deadlock: enumerate while other KV responses are landing.
+    With the range scan this hung the process for good on the first unlucky interleaving;
+    now the worst case is a query that takes its turn. Bounded here at well under the
+    server timeout, so a regression reads as a failure, not a hang.
+
+    Not deterministic against the old code (it needed the interleaving), which is why the
+    `never_calls_the_kv_range_scan` test carries the guarantee; this one checks the
+    replacement actually works under the conditions that killed its predecessor.
+    """
+    async def writer(round_number: int) -> None:
+        documents = {}
+        for i in range(40):
+            key, document = chunk_doc(f"w{round_number}.go", f"body-{i}")
+            documents[key] = document
+        await store.insert_many(collection, documents)
+
+    async def enumerate_repeatedly() -> int:
+        total = 0
+        for _ in range(12):
+            total += len(await store.scan_all_chunk_keys(collection))
+        return total
+
+    results = await asyncio.wait_for(
+        asyncio.gather(*(writer(n) for n in range(6)), enumerate_repeatedly()),
+        timeout=30)
+
+    assert results[-1] >= 0
+    assert len(await store.scan_all_chunk_keys(collection)) == 6 * 40
 
 
 async def test_a_scan_still_returns_everything_that_was_just_written(store, collection):
@@ -420,80 +460,3 @@ async def test_dropping_a_collection_forgets_what_we_wrote_to_it(store, temp_col
     assert store.mutation_state(temp_collection_name) is None
 
 
-# -- the scan must not be started on the event loop -----------------------------------------
-
-
-class _BlockingScan:
-    """A scan whose `__aiter__` blocks the thread that calls it, as the SDK's really does.
-
-    `acouchbase`'s `AsyncRangeScanRequest.__aiter__` is a plain method that calls into the
-    C++ core and waits on a future. Rows come back through an executor afterwards, so this
-    models the one part that is synchronous.
-    """
-
-    def __init__(self, ids, block_seconds: float) -> None:
-        self.ids, self.block_seconds = ids, block_seconds
-        self.aiter_thread = None
-
-    def __aiter__(self):
-        import threading
-        self.aiter_thread = threading.current_thread()
-        time.sleep(self.block_seconds)
-        return self
-
-    async def __anext__(self):
-        if not self.ids:
-            raise StopAsyncIteration
-        return type("Row", (), {"id": self.ids.pop(0)})()
-
-
-class _ScanningCollection:
-    def __init__(self, scan_result) -> None:
-        self.scan_result = scan_result
-
-    def scan(self, scan_type, options):
-        return self.scan_result
-
-
-async def test_a_slow_scan_does_not_stop_the_rest_of_the_server(monkeypatch):
-    """The live failure: a scan that did not come back froze the whole process. The submit
-    is synchronous and ran on the event loop, so the lease heartbeat stopped, `status`
-    stopped answering, and five queued codebases never started, while the server sat at
-    0.3% CPU. A status report then called its own live holder likely dead.
-
-    The assertion is not "the scan is fast" but "the loop kept running", which is the
-    property that was actually lost.
-    """
-    import threading
-
-    from cbcodesearch.config import load_settings
-    from cbcodesearch.store.couchbase import CouchbaseStore
-
-    scan = _BlockingScan(ids=["chunk::a", "chunk::b"], block_seconds=0.3)
-    store = CouchbaseStore(load_settings(env_file=None))
-
-    async def collection(_name):
-        return _ScanningCollection(scan)
-
-    monkeypatch.setattr(store, "collection", collection)
-    monkeypatch.setattr(store, "mutation_state", lambda _name: None)
-
-    ticks = 0
-
-    async def heartbeat():
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.01)
-            ticks += 1
-
-    beating = asyncio.ensure_future(heartbeat())
-    try:
-        keys = await store.scan_keys("code_x", "chunk::")
-    finally:
-        beating.cancel()
-
-    assert keys == ["chunk::a", "chunk::b"]
-    # The loop kept turning while the submit blocked: ~30 ticks in 0.3s, and zero is what
-    # a blocked loop produces.
-    assert ticks >= 5, f"the event loop was blocked for the whole scan ({ticks} ticks)"
-    assert scan.aiter_thread != threading.main_thread()

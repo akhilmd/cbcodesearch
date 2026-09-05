@@ -14,9 +14,10 @@ The delta loop is read → fold → replace-with-CAS, retried. Folding makes it 
 writer that loses the CAS re-reads the winner's document and applies the same delta to
 it, so concurrent writers compose instead of clobbering.
 
-The rebuild reads chunks over KV (prefix scan + batched gets), not SQL++. A query over
-the collection would need a primary index that exists for no other reason, and the KV
-path is the authority the reconcile already trusts (P-INV-9).
+The rebuild enumerates keys through `scan_all_chunk_keys` and reads the chunks with
+batched KV gets. The enumeration is the same one the reconcile trusts (P-INV-9): a bounded
+SQL++ key range at REQUEST_PLUS, since the KV range scan it replaced deadlocked the
+interpreter (see `CouchbaseStore.scan_keys`). The chunk bodies still come over KV.
 """
 
 from __future__ import annotations
